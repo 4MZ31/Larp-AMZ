@@ -1,0 +1,3 @@
+LARP v1.2.4 AMD | Windows x64 | DLSS 4.5 SR | build local 2026-12-10
+Base : 54ec3f621ed846813bc04142a0d3478d4300eb0a + integration d4r
+SHA-256 bin/larp.exe : 8bc7aafb98de4714cb7c0943264c9dbc0600c25909a324326cb6ad15275569c3

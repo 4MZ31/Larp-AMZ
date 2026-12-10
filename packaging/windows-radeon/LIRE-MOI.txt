@@ -1,0 +1,10 @@
+﻿LARP — build Windows x64 pour DLSS 4.5 Super Resolution sur Radeon
+
+Extraire toute l'archive dans un dossier accessible en écriture. Lancer configure.cmd une fois et indiquer son propre dossier de jeu contenant game_scarlett_master.exe. Utiliser ensuite series-s.cmd pour le profil Series S ou series-x.cmd pour le profil Series X. Les deux utilisent bin/larp.exe. Les sauvegardes, réglages, journaux et caches seront créés dans ce dossier.
+
+Pour essayer le DLSS 4.5 sur une Radeon compatible, préparer le paquet Windows x64 de d4r v0.1.5a dans un dossier séparé suivant la notice du projet. Copier son sous-dossier d4r complet dans bin/d4r. Le chemin attendu est bin/d4r/_nvngx.dll. Garder les modèles et les DLL de chaque architecture dans leur arborescence. Laisser le proxy OptiScaler de premier niveau dans le dossier de préparation.
+https://github.com/countervolts/d4r/releases/tag/v0.1.5a
+
+Choisir Model = M sous [DLSS] dans bin/d4r/d4r.ini. Dans le menu Image (F10) de LARP, choisir DLSS, Performance et la génération d'images désactivée, puis redémarrer avec le même lanceur. Le journal logs/play.log indique le moteur chargé ; bin/d4r/d4r_nvngx.log renseigne le modèle et l'adaptateur. La compatibilité et le rendu restent à confirmer sur le PC du testeur.
+
+Ce paquet fournit LARP, les shaders compilés et les dépendances de base Direct3D 12 et Visual C++. Les fournisseurs de mise à l'échelle sont facultatifs et fournis séparément. Le lanceur utilise l'écran choisi par Windows par défaut.
