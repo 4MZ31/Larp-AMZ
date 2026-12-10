@@ -1,3 +1,4 @@
-LARP v1.2.4 AMD | Windows x64 | DLSS 4.5 SR | build local 2026-12-10
-Base : 54ec3f621ed846813bc04142a0d3478d4300eb0a + integration d4r
-SHA-256 bin/larp.exe : 8bc7aafb98de4714cb7c0943264c9dbc0600c25909a324326cb6ad15275569c3
+LARP v1.2.4 AMD | Windows x64 | DLSS 4.5 SR | bêta 2
+Base LARP 54ec3f621ed846813bc04142a0d3478d4300eb0a + moteur d4r natif
+SHA-256 bin/larp.exe  d6135d74df57502e77f4b066829e769ea491dc4bab358f62e31a7aabba77c0b7
+Cargo release, LTO désactivée. d4r windows.11.30. Modèle M observé en jeu sur RX 7800 XT.

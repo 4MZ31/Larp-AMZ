@@ -69,9 +69,9 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 
 ### Optional DLSS 4.5 Super Resolution on Windows Radeon
 
-This experimental build can use the Windows x64 d4r v0.1.5a SR provider on a supported Radeon. Keep the existing LARP installation and its launchers. Prepare the [upstream d4r package](https://github.com/countervolts/d4r/releases/tag/v0.1.5a) in a separate folder following its instructions, then place its complete prepared `d4r` folder next to `bin/larp.exe`. LARP calls `bin/d4r/_nvngx.dll` directly. Leave the package's top-level OptiScaler proxy in its staging folder. The d4r selector, architecture-specific libraries and privately prepared models belong together. LARP distributes this build separately from those files.
+On Windows Radeon, selecting DLSS lets this build load the native D3D12 engine from `bin/d4r-native/nvngx.dll`. Prepare the [Windows d4r package](https://github.com/countervolts/d4r-nightly/releases/tag/windows.11.30) with its upstream instructions and keep the contents of its prepared `d4r` folder together in `bin/d4r-native`. The two LARP launchers use the same provider.
 
-For DLSS 4.5 Performance, set `Model = M` under `[DLSS]` in `bin/d4r/d4r.ini`. The shipped d4r configuration selects K by default. In LARP's F10 Picture menu select DLSS, Performance and frame generation off, then restart LARP so it can initialize the provider on the selected adapter. Use the existing FSR option to switch back. For diagnosis, record the DLSS initialization result in LARP's log and the model/adapter reported in `bin/d4r/d4r_nvngx.log`. Verify game output on the intended GPU and driver before treating it as supported.
+For an RX 7800 XT, install the M and M-LDR engine packages for gfx1101, set `Model = M` under `[DLSS]` and `D4R_DX_NET = dxil` under `[Env]` in `bin/d4r-native/d4r.ini`. In the F10 Picture menu select DLSS, Performance and frame generation off, then restart with the same launcher. Check `logs/play.log` for NGX initialization and `bin/d4r-native/d4r_nvngx.log` for the engine and model used during rendering.
 
 ### Step 4 — Choose `series-s.cmd` or `series-x.cmd` by VRAM
 

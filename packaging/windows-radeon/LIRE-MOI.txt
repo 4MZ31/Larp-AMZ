@@ -1,10 +1,10 @@
-﻿LARP — build Windows x64 pour DLSS 4.5 Super Resolution sur Radeon
+﻿LARP DLSS 4.5 AMD — bêta 2 pour Windows x64
 
-Extraire toute l'archive dans un dossier accessible en écriture. Lancer configure.cmd une fois et indiquer son propre dossier de jeu contenant game_scarlett_master.exe. Utiliser ensuite series-s.cmd pour le profil Series S ou series-x.cmd pour le profil Series X. Les deux utilisent bin/larp.exe. Les sauvegardes, réglages, journaux et caches seront créés dans ce dossier.
+1. Extraire tout le ZIP dans un nouveau dossier accessible en écriture.
+2. Exécuter preparer-d4r.cmd une fois. L’outil télécharge d4r windows.11.30, vérifie son SHA-256 et ouvre l’installateur amont. Accepter le téléchargement des dépendances et la préparation des modèles pour la carte locale. Prévoir une connexion Internet, plusieurs Go libres et quelques minutes. Le premier téléchargement peut dépasser 1 Go.
+3. Exécuter configure.cmd et sélectionner son propre dossier de jeu contenant game_scarlett_master.exe.
+4. Lancer series-s.cmd ou series-x.cmd. Les deux profils utilisent le même exécutable. Le réglage initial est DLSS en mode Performance avec la génération d’images désactivée.
 
-Pour essayer le DLSS 4.5 sur une Radeon compatible, préparer le paquet Windows x64 de d4r v0.1.5a dans un dossier séparé suivant la notice du projet. Copier son sous-dossier d4r complet dans bin/d4r. Le chemin attendu est bin/d4r/_nvngx.dll. Garder les modèles et les DLL de chaque architecture dans leur arborescence. Laisser le proxy OptiScaler de premier niveau dans le dossier de préparation.
-https://github.com/countervolts/d4r/releases/tag/v0.1.5a
+Sur RX 7800 XT, avec le pilote Windows 32.0.32029.2010, d4r a initialisé le moteur Direct3D 12 natif et enregistré au moins 600 images avec le modèle M, de 1920 × 1088 vers 3840 × 2160. La compatibilité des autres GPU reste à vérifier.
 
-Choisir Model = M sous [DLSS] dans bin/d4r/d4r.ini. Dans le menu Image (F10) de LARP, choisir DLSS, Performance et la génération d'images désactivée, puis redémarrer avec le même lanceur. Le journal logs/play.log indique le moteur chargé ; bin/d4r/d4r_nvngx.log renseigne le modèle et l'adaptateur. La compatibilité et le rendu restent à confirmer sur le PC du testeur.
-
-Ce paquet fournit LARP, les shaders compilés et les dépendances de base Direct3D 12 et Visual C++. Les fournisseurs de mise à l'échelle sont facultatifs et fournis séparément. Le lanceur utilise l'écran choisi par Windows par défaut.
+Pour vérifier le résultat sur votre carte, ouvrir logs/play.log et bin/d4r-native/d4r_nvngx.log après avoir affiché le jeu. Chercher SuperSampling.Available=1, puis une ligne engine frame … recorded on D3D12 contenant preset M. Pour un retour, préciser la carte, le pilote et le profil Series S ou X.

@@ -797,8 +797,8 @@ fn registry_text(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-/// d4r installs its D3D12 command-list backend at initialization. Only start
-/// it for an explicit DLSS choice on a native Windows Radeon device.
+/// Only initialize the optional Radeon runtime for an explicit DLSS choice
+/// on native Windows. Other choices keep the driver's NGX discovery.
 fn wants_d4r(amd: bool, wine: bool, asked: u32) -> bool {
     amd && !wine && asked == DLSS
 }
@@ -816,7 +816,7 @@ fn radeon_d4r_requires_an_explicit_windows_dlss_request() {
 
 /// Prefer the optional d4r runtime beside the executable when requested.
 /// Otherwise use the existing NGX discovery, including Wine's registry keys.
-fn load_core(d4r: bool) -> Result<(usize, String), String> {
+fn load_core(d4r: bool) -> Result<(usize, String, &'static [Layout]), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
@@ -824,11 +824,19 @@ fn load_core(d4r: bool) -> Result<(usize, String), String> {
 
     if d4r {
         let exe = std::env::current_exe().map_err(|e| format!("cannot locate larp.exe for d4r: {e}"))?;
-        let path = exe.with_file_name("d4r").join("_nvngx.dll");
-        if path.try_exists().map_err(|e| format!("{}: {e}", path.display()))? {
+        // The native D3D12 engine and the earlier HIP runtime have different
+        // layouts on disk. Keep each with its own matching models and DLLs.
+        for (dir, dll, layouts) in [
+            ("d4r-native", "nvngx.dll", &LAYOUTS[..1]),
+            ("d4r", "_nvngx.dll", &LAYOUTS[..]),
+        ] {
+            let path = exe.with_file_name(dir).join(dll);
+            if !path.try_exists().map_err(|e| format!("{}: {e}", path.display()))? {
+                continue;
+            }
             let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
             // SAFETY: NUL-terminated absolute path. Search dependencies next to
-            // the architecture selector and in System32.
+            // the selected runtime and in System32.
             let module = unsafe {
                 LoadLibraryExW(
                     file.as_ptr(),
@@ -840,7 +848,7 @@ fn load_core(d4r: bool) -> Result<(usize, String), String> {
                 let error = std::io::Error::last_os_error();
                 return Err(format!("cannot load d4r {}: {error}", path.display()));
             }
-            return Ok((module as usize, format!("d4r {}", path.display())));
+            return Ok((module as usize, format!("{dir} {}", path.display()), layouts));
         }
     }
     let mut tried = Vec::new();
@@ -850,7 +858,7 @@ fn load_core(d4r: bool) -> Result<(usize, String), String> {
         // SAFETY: a terminated path.
         let module = unsafe { LoadLibraryW(w.as_ptr()) };
         if !module.is_null() {
-            return Ok((module as usize, path));
+            return Ok((module as usize, path, &LAYOUTS));
         }
         tried.push(path);
     }
@@ -911,9 +919,11 @@ unsafe extern "C" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
 }
 
 /// Which layout the core's parameter maps have: an integer and a float set
-/// and read back on a map of its own. None if neither layout reads them.
-fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
-    for layout in LAYOUTS {
+/// and read back on a map of its own. The native d4r shim builds its
+/// parameter object with the Microsoft C++ ABI. For that runtime probe only
+/// the matching (reverse overload) table, never an incompatible float slot.
+fn probe(allocate: GetParams, destroy: DestroyParams, layouts: &[Layout]) -> Option<Layout> {
+    for &layout in layouts {
         let mut params = std::ptr::null_mut();
         // SAFETY: the core's export; it writes the map's pointer.
         if !succeeded(unsafe { allocate(&mut params) }) || params.is_null() {
@@ -965,7 +975,7 @@ pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let d4r = wants_d4r(host.is_amd(), crate::host::on_wine(), ASKED_UPSCALER.load(Relaxed));
-    let (module, core) = load_core(d4r)?;
+    let (module, core, layouts) = load_core(d4r)?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
     let allocate = export(module, c"NVSDK_NGX_D3D12_AllocateParameters")?;
@@ -1031,7 +1041,7 @@ pub fn prepare() -> Result<String, String> {
             result_text(result)
         ));
     }
-    let layout = probe(allocate, destroy).ok_or("NGX's parameter maps have neither known layout")?;
+    let layout = probe(allocate, destroy, layouts).ok_or_else(|| format!("unrecognized NGX parameter map from {core}"))?;
     let mut caps = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { get_capability(&mut caps) };
