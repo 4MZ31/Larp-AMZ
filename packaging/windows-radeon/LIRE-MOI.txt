@@ -1,10 +1,11 @@
-﻿LARP DLSS 4.5 AMD — bêta 2 pour Windows x64
+Larp-AMZ v0.0.4 for Windows x64
 
-1. Extraire tout le ZIP dans un nouveau dossier accessible en écriture.
-2. Exécuter preparer-d4r.cmd une fois. L’outil télécharge d4r windows.11.30, vérifie son SHA-256 et ouvre l’installateur amont. Accepter le téléchargement des dépendances et la préparation des modèles pour la carte locale. Prévoir une connexion Internet, plusieurs Go libres et quelques minutes. Le premier téléchargement peut dépasser 1 Go.
-3. Exécuter configure.cmd et sélectionner son propre dossier de jeu contenant game_scarlett_master.exe.
-4. Lancer series-s.cmd ou series-x.cmd. Les deux profils utilisent le même exécutable. Le réglage initial est DLSS en mode Performance avec la génération d’images désactivée.
+Extract the complete ZIP into a new writable folder and run configure.cmd. Enter your own game folder containing game_scarlett_master.exe. Run series-x.cmd for Series X or series-s.cmd for Series S. Both launchers use the same executable. Press F10 in game to change graphics settings.
 
-Sur RX 7800 XT, avec le pilote Windows 32.0.32029.2010, d4r a initialisé le moteur Direct3D 12 natif et enregistré au moins 600 images avec le modèle M, de 1920 × 1088 vers 3840 × 2160. La compatibilité des autres GPU reste à vérifier.
+The included RX 7800 XT preset uses FSR 4.1.2 Quality at 2560 x 1440, a 60 FPS game target and XeSS Frame Generation at 2x. To compare the three-minute prologue runs, use Series X and the same save and route. The preset requests Windows display 3. Set display_monitor to default in options.ini for automatic placement.
 
-Pour vérifier le résultat sur votre carte, ouvrir logs/play.log et bin/d4r-native/d4r_nvngx.log après avoir affiché le jeu. Chercher SuperSampling.Available=1, puis une ligne engine frame … recorded on D3D12 contenant preset M. Pour un retour, préciser la carte, le pilote et le profil Series S ou X.
+After a normal exit, open logs/play.log. Search for "lighting rectangle: unit-W GS active" and the pair_ms_per_present field in "GPU lighting timings". Align the 180-second interval on the first XeSS-FG session entry with reason="first_2x".
+
+Optional d4r model M: run preparer-d4r.cmd, allow the installer to prepare the model on your PC, then select DLSS in F10. Optional RedDuke: obtain the upstream RedDuke 1.4.1 package, copy OptiScaler/dlss5nr to bin/dlss5nr, replace its dlss5nr_runtime.dll with options/redduke/dlss5nr_runtime.dll, then enable neural rendering in F10.
+
+Release notes and source: https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.0.4

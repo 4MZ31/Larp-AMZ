@@ -83,6 +83,42 @@ The Radeon build includes the [RedDuke resize fix](../tools/dlss5nr/README.md). 
 
 To try Intel XeSS Frame Generation, select Intel XeSS-FG and 2x in F10. Restart when prompted so LARP can create the Intel swap chain. On Radeon, Intel supports one generated frame per rendered frame. The package carries the unmodified XeSS-FG and XeLL DLLs from the [Intel XeSS SDK 3.0.2](https://github.com/intel/xess/releases/tag/v3.0.2) under `bin/xess`. LARP uses the Intel swap chain for the splash and enables timing markers once the proxy is ready. While XeSS-FG is requested, the log reports `XeSS-FG session` roughly every five seconds of presentation. Compare `interval_2x` with `interval_samples`. A cumulative `gaps_after_first_2x` of zero means every observed sample since the first confirmed double presentation also achieved 2x. Startup pass-through, single frames, inconclusive results and failed presentation setup are counted separately.
 
+### Radeon v5 GPU timings
+
+The v5 Windows launchers enable `LARP_GPU_STAGE_TIMES=1`. Both Series profiles target 60 rendered FPS at 2560 × 1440, with AMD FSR in Quality mode and Intel XeSS Frame Generation at 2×. F10 changes the graphics settings. Compare the same route with a warm cache when switching between Native and Quality.
+
+During play, read `logs/play.log.err`. After a normal exit, the launcher merges it into `logs/play.log`. Search for `GPU stage timings` beside the frame-rate summary. Each graphics or compute row gives `render_ms_per_present`, `fsr_ms_per_present` and `capture_ms_per_present` in milliseconds per title present during the window. Render covers the remaining measured work in title command lists, including their barriers. Capture covers the copies of depth and motion vectors and their barriers. The queues can overlap. Check the dispatch, capture and list counts for coverage. A result of `n/a` means no usable measurement. GPU work can complete in the next reporting window.
+
+The `xess_present_queue_ms` value is the mean over `confirmed_2x_samples`. It samples the graphics queue around the Intel proxy's Present call at most once every eight title frames. Only samples for which Intel confirmed a successful 2× presentation are accepted. This interval can include queue waits, pacing and other work submitted between the markers. The Intel SDK exposes no separate GPU timer for its interpolation kernels. Read this value alongside the existing `XeSS-FG session` counts.
+
+### Radeon v6 render-pass timings
+
+The v6 launchers enable `LARP_GPU_PASS_TIMES=1` alongside `LARP_GPU_STAGE_TIMES=1`. The output stays at 2560 × 1440 with FSR Quality and XeSS Frame Generation at 2×. For a comparison with v5, use the same launcher, save and prologue sequence. Align the 180 seconds on the first confirmed XeSS 2× presentation, as in the v4/v5 comparison.
+
+Search the runtime log for `GPU render pass`. Each `GPU render pass` row carries its window, queue, rank, source, pass label, span count, raw GPU ticks and `ms_per_present`. Rows are sorted by cost. Their ticks, including remainder rows, sum to `render_ticks` in the matching `GPU render pass timings` summary. For a route average in milliseconds, weight each window's `ms_per_present` by its `title_presents` count. Include every measured window for that queue. Review the remainder rows and missing-list counts before interpreting an absent pass. Numbered phases use the title's phase table when available. Work outside a known phase can be identified by its graphics targets or compute program. Work without an attributable label is reported separately. A measured interval can include barriers or other commands before the next marker. Reporting these timings adds instrumentation, so compare the v6 frame rate to the v5 baseline when interpreting the profile.
+
+### Radeon v7 lighting timings
+
+Both v7 launchers also enable `LARP_GPU_LIGHTING_TIMES=1`. For the RX 7800 XT prologue benchmark, use the same Series X launcher, save and route as v6. Keep FSR Quality and XeSS 2× and align the 180-second interval on the first confirmed 2× presentation.
+
+In the game log, find `GPU lighting timings` and the matching `GPU lighting breakdown` rows for the same queue and window. Rank the shader signatures by GPU ticks to locate the largest contributors to `phase 1: lighting`. The `accounted_ticks` field sums all rows, including the remainder, and should equal `lighting_ticks`. The detailed recorder uses the standard launcher with no active Tracy connection. Full card timing or a connected Tracy profiler uses the existing profiler markers. Each interval can include barriers or other GPU work between markers. A signature identifies a shader or shader combination. The log does not assign visual effects to these signatures.
+
+### Radeon v8 lighting signature coverage
+
+V8 tracks up to 4,096 distinct lighting signatures per queue and reporting window using the timestamps captured in v7. For the 180-second prologue comparison, use the same Series X launcher, save and route with FSR Quality and XeSS 2x.
+
+Each window lists the 128 most expensive tracked signatures by total GPU ticks. A named row with `beyond_v7_cap=true` identifies work first seen after the first 128 distinct signatures. The summary field `beyond_v7_cap_ticks` counts all tracked time that would have gone into v7's `signature_capacity` on this run, including cheaper signatures combined in `ranked_tail`. This field overlaps the detail rows. For totals, sum the breakdown rows once and compare with `lighting_ticks`.
+
+`ranked_tail` sums tracked signatures below the reporting cutoff. `signature_capacity` covers untracked signatures beyond 4,096. `marker_capacity` still reports time beyond v7's per-list marker budget. Use `tracked_signatures` and `reported_signatures` to see how many signatures were counted and how many appear individually.
+
+### Radeon v9 lighting rectangle
+
+The v8 prologue recorded 6,104 intervals for vertex `25ebc92075b62822` with pixel `48e74d16cbfa45e3` over 6,104 title presentations. The measured intervals averaged 0.537 ms per presentation on the RX 7800 XT. The captured containers name the programs `VS_TiledLighting_fdbb4ddc_Wrapped` and `TL_PS_NoDir_PBR_MATERIAL_STANDARD_42ad1e50_Wrapped`: the title's tiled-lighting path for its standard PBR material, variant `NoDir`. The recorded pipeline uses rectangle geometry, an EQUAL depth test and two unblended render targets (RGBA16_FLOAT and R32_UINT). The VS emits only clip-space position with W fixed at 1. The PS reads pixel position and resources and writes both outputs. The meaning of the integer output remains unknown.
+
+V9 specializes LARP's generated rectangle geometry stage for the verified host bytecode of both shaders on native Windows AMD. It emits the same two triangles in the same order and uses the constant W during corner detection and position output. The original lighting VS and PS are used in both paths. To assemble the Windows package from source, compile LARP and run `packaging/windows-radeon/build-lighting-gs.ps1 -PackageDir <package>` to generate the companion shader in `bin`. If the companion shader is unavailable or refused, LARP tries the generic rectangle stage.
+
+Use Series X, the same save and route, FSR Quality and XeSS 2x. Align the 180 seconds on the first confirmed 2x presentation. In the log, verify `lighting rectangle: unit-W GS active`. `GPU lighting pair context` and `GPU lighting pair bindings` show sampled draw geometry, targets and declared resource ranges. A base descriptor does not identify every dynamically selected texture. In `GPU lighting timings`, `pair_ticks`, `pair_spans` and `pair_ms_per_present` cover attributable intervals including signatures below the display cutoff. These fields overlap the lighting total. Compare complete graphics windows, weighted by title presentations, alongside rendered FPS, marker capacity, span counts and image quality.
+
 When a run of missing captures follows a confirmed 2x, look for `XeSS-FG: missing capture interval`. Its counters cover the span from one presentation boundary to the next. Zero `ffx_dispatch_calls` across the run means LARP saw no call to the intercepted FidelityFX dispatch entry point in that span. Compare calls with evaluations, captures recorded and captures published to locate losses. Video write-backs and game ticks provide context. A single-frame Intel warning includes the reset source and whether the presenter just re-enabled interpolation.
 
 ### Step 4 — Choose `series-s.cmd` or `series-x.cmd` by VRAM

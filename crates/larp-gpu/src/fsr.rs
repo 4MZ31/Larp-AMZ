@@ -401,6 +401,9 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// End marker for an SDK call that rejected the dispatch or recorded only part of it.
+pub(crate) const CARD_FAILED: &str = "layer: failed FidelityFX dispatch cleanup";
+
 /// What the card's time in a dispatch of `library`'s upscaler goes under
 /// (`crate::cardzones`).
 pub(crate) fn card_name(library: ffx::Library) -> &'static str {
@@ -465,7 +468,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
-            crate::cardzones::own(list, card_name(runtime.library));
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
@@ -475,9 +477,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 }
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            crate::cardzones::own(list, card_name(runtime.library));
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            let dispatched = unsafe { (api.dispatch)(&mut *context, &d.header) };
+            // End the SDK interval before restoring bindings or copying FG inputs.
+            let end = if dispatched == ffx::OK { crate::cardzones::AFTER_UPSCALER } else { CARD_FAILED };
+            crate::cardzones::own(list, end);
+            result = Some(dispatched);
         } else {
             let reason = crate::dlss::missing_input_reason(host[1].is_some(), host[2].is_some());
             crate::dlssfg::capture_unavailable(title_list, reason);
@@ -496,7 +503,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
             }
         };
-        let Some(result) = result else { restore_title_states(); return };
+        let Some(result) = result else {
+            restore_title_states();
+            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+            return;
+        };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.

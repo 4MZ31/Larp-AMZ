@@ -5,6 +5,8 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+mod lighting_rect;
+
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
@@ -583,6 +585,10 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Whether this PSO uses the shader pair selected by the lighting probe.
+    pub(crate) lighting_probe: bool,
+    /// Stable shader signature for the lighting breakdown, built on first use.
+    pub(crate) lighting_name: std::sync::OnceLock<String>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -888,6 +894,7 @@ impl HostPipeline {
                 mesh: false,
                 pso,
                 root,
+                lighting_probe: false,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -898,6 +905,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                lighting_name: std::sync::OnceLock::new(),
             });
         }
         let Some(g) = g else {
@@ -945,6 +953,7 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 root,
+                lighting_probe: false,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -955,6 +964,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                lighting_name: std::sync::OnceLock::new(),
             });
         }
 
@@ -1005,8 +1015,8 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+        let name = |gs: Option<&[u8]>| match gs {
+            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), gs], &state),
             None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
@@ -1026,13 +1036,37 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
+        let lighting_probe = crate::draw::lighting_probe::matches(&bound);
+        let unit_w = if lighting_probe && rect_gs.is_some() && host.is_amd() && !crate::host::on_wine() {
+            lighting_rect::code(dxil(0), dxil(1))
+        } else {
+            None
+        };
         let made = with_rect_fallback(
             rect_gs.is_some(),
             |with_gs| {
-                if !with_gs {
+                if with_gs {
+                    if let Some(gs) = unit_w {
+                        let generic = desc.GS;
+                        desc.GS = D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: gs.as_ptr().cast(),
+                            BytecodeLength: gs.len(),
+                        };
+                        let specialized = make(&desc, &name(Some(gs)));
+                        desc.GS = generic;
+                        match specialized {
+                            Ok(pso) => {
+                                tracing::info!(?shaders, "lighting rectangle: unit-W GS active");
+                                return Ok(pso);
+                            }
+                            Err(e) if super::blobs::passed_over() => return Err(e),
+                            Err(e) => tracing::warn!(error = %e, "lighting rectangle: unit-W GS refused, retrying generic GS"),
+                        }
+                    }
+                } else {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                make(&desc, &name(rect_gs.as_deref().filter(|_| with_gs)))
             },
             super::blobs::passed_over,
             || {
@@ -1072,6 +1106,7 @@ impl HostPipeline {
             mesh: false,
             pso,
             root,
+            lighting_probe,
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
@@ -1081,6 +1116,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            lighting_name: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

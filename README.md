@@ -1,25 +1,20 @@
-# LARP for AMD Radeon
+# Larp-AMZ for AMD Radeon
 
-**[Download LARP v4 for Windows x64 (ZIP)](https://github.com/4MZ31/Larp-AMZ/releases/download/v1.2.4-amd-dlss45-beta.3/Larp-Radeon-XeSS2-v4-Windows-x64.zip)** · [v4 release notes](https://github.com/4MZ31/Larp-AMZ/releases/tag/v1.2.4-amd-dlss45-beta.3) · [SHA-256 checksum](https://github.com/4MZ31/Larp-AMZ/releases/download/v1.2.4-amd-dlss45-beta.3/SHA256SUMS.txt)
+[Download v0.0.4 for Windows x64](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.0.4/Larp-AMZ-v0.0.4-Windows-x64.zip) · [Release notes](https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.0.4) · [SHA-256 checksum](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.0.4/SHA256SUMS.txt)
 
-This experimental build ships with the FSR and XeSS Frame Generation preset used on a Radeon RX 7800 XT. The ZIP includes both the Series S and Series X launchers. DLSS 4.5 Super Resolution with model M is available as an optional upscaler through d4r.
+Larp-AMZ is a Windows x64 build of the LARP compatibility layer with Series S and Series X profiles. The v0.0.4 package includes the Radeon v9 tiled-lighting diagnostics and the graphics preset used on the RX 7800 XT.
 
-## Launch the game
+## Run the game
 
-1. Download the Windows x64 ZIP above and extract it into a new folder you can write to.
-2. Run `configure.cmd` from the extracted folder. At the prompt, enter the path to your own game folder containing `game_scarlett_master.exe` and press **Enter**.
-3. Double-click **`series-s.cmd` for Series S** or **`series-x.cmd` for Series X**. Both use the same executable and graphics preset. The launcher selects which console the game sees.
+1. Extract the complete ZIP into a new writable folder.
+2. Run `configure.cmd` and enter the folder containing your own `game_scarlett_master.exe`.
+3. Run `series-s.cmd` for Series S or `series-x.cmd` for Series X. Both launchers use the same executable. Press **F10** in game to change graphics settings.
 
-The included FSR and XeSS components are ready on first launch. Press **F10** in game to change graphics settings. For later sessions, open either launcher directly.
+## Radeon preset and benchmark
 
-## RX 7800 XT test preset
+The included preset uses FSR 4.1.2 Quality at 2560 × 1440, a 60 FPS game target and XeSS Frame Generation at 2×. The preset requests Windows display 3. Set `display_monitor = default` in `options.ini` for automatic placement.
 
-- **Picture:** 2560 × 1440, borderless, AMD FSR 4.1.2 in Native mode. Motion blur is off.
-- **Frame rate:** 60 FPS game target, with Intel XeSS Frame Generation set to 2× (one intermediate frame per rendered frame when interpolation succeeds).
-- **Display and overlay:** Windows monitor 1, new overlay style, panel in the top-right corner.
-- **Neural rendering:** RedDuke is off. Its saved settings are 25% scale, one pass, Natural style and 75% skin structure.
-
-XeSS produced intermediate frames on the RX 7800 XT. Some frames after the first successful interpolation were presented only once. To check your own session, close the game normally, open `logs/play.log` and search for `XeSS-FG session`. The `gaps_after_first_2x` counter records gaps after the first confirmed 2× result.
+On a Radeon RX 7800 XT, the specialized unit-W geometry shader was active during a three-minute prologue run. The lighting pair took 0.53693 ms per game presentation, compared with 0.53707 ms in v8. Rendered FPS averaged 35.76 and 35.67, respectively. A single run per build did not establish a repeatable gain.
 
 ## Optional DLSS 4.5 model M
 
@@ -27,10 +22,10 @@ XeSS produced intermediate frames on the RX 7800 XT. Some frames after the first
 2. Start either launcher, press **F10**, and select **DLSS** as the upscaler.
 3. After playing, open `bin/d4r-native/d4r_nvngx.log`. Look for an `engine frame` entry containing both `recorded on D3D12` and `preset M` to confirm that the model processed a frame.
 
-The earlier beta 2 test recorded at least 600 model M frames on an RX 7800 XT with Windows driver 32.0.32029.2010, from 1920 × 1088 to 3840 × 2160. The v4 preset above uses FSR at native 1440p. [d4r Windows release](https://github.com/countervolts/d4r-nightly/releases/tag/windows.11.30)
+The earlier beta 2 test recorded at least 600 model M frames on an RX 7800 XT with Windows driver 32.0.32029.2010, from 1920 × 1088 to 3840 × 2160. The v0.0.4 preset uses FSR Quality at 1440p. [d4r Windows release](https://github.com/countervolts/d4r-nightly/releases/tag/windows.11.30)
 
-## Source and build
+## Build from source
 
-The public source tree is based on LARP AMD revision `54ec3f6`. To compile that tree on Windows, use the toolchain specified in `rust-toolchain.toml` and run `cargo build --locked --release -p larp` from the repository root. To reproduce the v4 test configuration, use the packaged build linked above.
+Use the Rust toolchain specified in `rust-toolchain.toml`. From the repository root, run `cargo build --locked --release -p larp` on Windows. The public tag `v0.0.4` contains the source for this release. To assemble the geometry shader alongside the executable, run `packaging/windows-radeon/build-lighting-gs.ps1 -PackageDir <package-folder>` with the Windows SDK compiler specified in the script.
 
 [Upstream LARP](https://github.com/larpcity/larp) · [Upstream documentation](README-upstream.md) · [License](LICENSE)

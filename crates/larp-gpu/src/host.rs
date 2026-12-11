@@ -9399,6 +9399,12 @@ impl Host {
         }
     }
 
+    /// Tick rate of a queue for GPU duration queries, independent of CPU clock calibration.
+    pub(crate) fn stage_clock_hz(&self, queue: usize) -> Option<u64> {
+        // SAFETY: a plain query on an initialized graphics or compute queue.
+        unsafe { self.queues[queue].GetTimestampFrequency() }.ok().filter(|&hz| hz != 0)
+    }
+
     /// Records a PIX `SetMarker` onto the host command queue for `kind`.
     pub(crate) fn queue_pix_set_marker(&self, kind: u32, name: &str) {
         let queue = crate::queues::for_kind(kind);
@@ -10215,6 +10221,8 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        let time_sync = !late && crate::cardzones::stage_times();
+        let mut sync_stage_runs = Vec::new();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -10270,7 +10278,11 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                let command = list.list.cast().ok();
+                if time_sync && command.is_some() {
+                    sync_stage_runs.push(*list);
+                }
+                lists.push(command);
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -10651,6 +10663,17 @@ impl Host {
                 self.removal_data(runs),
                 last_notes(runs)
             ));
+        }
+        // The asynchronous path returns above and lands its detached lists on the
+        // relay. Here the borrowed recordings are still alive under the submission
+        // lock. Only read their queries after the last group actually completed.
+        if !sync_stage_runs.is_empty() {
+            let finished = unsafe { self.fences[queue].GetCompletedValue() };
+            if finished != u64::MAX && finished >= submitted[queue] {
+                for run in sync_stage_runs {
+                    crate::cardzones::sync_stages_landed(queue, run);
+                }
+            }
         }
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);
@@ -15084,13 +15107,13 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                if let Some(xess) = &p.xess { xess.present_start(xess_id); }
-                let result = p.swap_chain.Present(0, present_flags());
-                if let Some(xess) = &mut p.xess {
-                    xess.present_end(xess_id, result, xess_requested);
-                } else if xess_requested {
-                    crate::xefg::record_native_present(result);
-                }
+                let result = if let Some(xess) = &mut p.xess {
+                    xess.present(self, &self.queues[crate::queues::GRAPHICS], &p.swap_chain, frame, xess_id, xess_requested)
+                } else {
+                    let result = p.swap_chain.Present(0, present_flags());
+                    if xess_requested { crate::xefg::record_native_present(result); }
+                    result
+                };
                 presented(result);
                 if streamline {
                     crate::slfg::after_present();

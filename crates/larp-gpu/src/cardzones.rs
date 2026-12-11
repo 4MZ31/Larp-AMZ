@@ -109,6 +109,10 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+mod stages;
+pub use stages::{lighting_times, pass_times};
+pub(crate) use stages::{stage_times, xess_present_sample};
+
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
@@ -139,10 +143,22 @@ pub(crate) fn draws_by_pipeline() -> bool {
     times()
 }
 
+/// Detail marks use their own allowance. On a busy list the final detail
+/// timestamp starts an unattributed tail; the ordinary stage budget remains
+/// available to delimit later FSR dispatches and captures.
+const PASS_DETAIL_LIMIT: u8 = 96;
+const PASS_OVERFLOW: &str = "render pass detail limit reached";
+const PHASE_WORK: &str = "title phase work";
+const LIGHTING_PHASE: &str = "phase 1: lighting";
+const LIGHTING_DRAW: &str = "lighting draw ";
+const LIGHTING_DISPATCH: &str = "lighting dispatch ";
+const LIGHTING_OVERFLOW: &str = "lighting detail limit reached";
+const LIGHTING_DETAIL_LIMIT: u8 = 64;
+
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if times() { 4095 } else if larp_tracy::ON { 255 } else if pass_times() { 32 + usize::from(PASS_DETAIL_LIMIT) + 1 } else { 32 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -156,7 +172,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
-    if times() {
+    if times() || stage_times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -172,6 +188,10 @@ thread_local! {
 /// title's recording, which puts back what it got.
 pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
+}
+
+pub(crate) fn profiling_lighting() -> bool {
+    lighting_times() && SCOPE.get() == Some(LIGHTING_PHASE)
 }
 
 /// The timestamps of a list and where they are read.
@@ -207,6 +227,9 @@ struct Marks {
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// Omit incomplete stage intervals when timestamp capacity was exceeded.
+    truncated: bool,
+    stage_landed: Option<(usize, u64, u64)>,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -217,6 +240,11 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    detail_marks: AtomicU8,
+    /// Additional boundaries within a lighting interval, counted separately
+    /// from phase entries. The last reserved timestamp begins its capped tail.
+    lighting_marks: AtomicU8,
+    lighting_pipeline: AtomicU64,
     marks: Mutex<Marks>,
 }
 
@@ -227,13 +255,18 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        if !on() {
+        if !on() && !stage_times() {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.detail_marks.store(0, Ordering::Relaxed);
+        self.lighting_marks.store(0, Ordering::Relaxed);
+        self.lighting_pipeline.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
+        m.truncated = false;
+        m.stage_landed = None;
     }
 }
 
@@ -277,8 +310,88 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// named by `name` if the last one was for another kind or under another
 /// phase of the title's.
 #[inline(always)]
-pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+pub(crate) fn mark(
+    list: &HostList,
+    pipeline: &crate::pipeline::host::HostPipeline,
+    what: u64,
+    name: impl FnOnce() -> Cow<'static, str>,
+) {
+    if pass_times() && !times() && !larp_tracy::connected() {
+        if let Some(scope) = SCOPE.get() {
+            if lighting_times() && scope == LIGHTING_PHASE {
+                lighting_mark(list, scope, pipeline);
+            } else {
+                detail_mark(list, PHASE_WORK.as_ptr() as u64, Some(scope), || Cow::Borrowed(PHASE_WORK));
+            }
+        } else {
+            detail_mark(list, what, None, name);
+        }
+    } else {
+        profiler_mark(list, what, name);
+    }
+}
+
+/// Keep the v6 parent key through child changes, including the capped tail.
+/// A layer mark or the next title phase therefore ends lighting as before.
+fn lighting_mark(list: &HostList, scope: &'static str, pipeline: &crate::pipeline::host::HostPipeline) {
+    let zones = &list.zones;
+    let what = PHASE_WORK.as_ptr() as u64;
+    let key = detail_key(what, Some(scope));
+    let pso = pipeline.pso.as_raw() as u64;
+    let count = zones.lighting_marks.load(Ordering::Relaxed);
+    if zones.key.load(Ordering::Relaxed) != key {
+        // The first signature replaces the original phase-entry timestamp.
+        // detail_mark still controls the entire v6 phase-entry allowance.
+        detail_mark(list, what, Some(scope), || {
+            zones.lighting_pipeline.store(pso, Ordering::Relaxed);
+            if count > LIGHTING_DETAIL_LIMIT {
+                Cow::Borrowed(LIGHTING_OVERFLOW)
+            } else {
+                lighting_name(pipeline)
+            }
+        });
+    } else if count <= LIGHTING_DETAIL_LIMIT
+        && zones.detail_marks.load(Ordering::Relaxed) <= PASS_DETAIL_LIMIT
+        && zones.lighting_pipeline.load(Ordering::Relaxed) != pso
+    {
+        zones.lighting_marks.store(count + 1, Ordering::Relaxed);
+        zones.lighting_pipeline.store(pso, Ordering::Relaxed);
+        let name = if count == LIGHTING_DETAIL_LIMIT {
+            Cow::Borrowed(LIGHTING_OVERFLOW)
+        } else {
+            lighting_name(pipeline)
+        };
+        marked(&list.list, zones, key, Some(scope), name);
+    }
+}
+
+fn detail_key(what: u64, scope: Option<&'static str>) -> u64 {
+    (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1
+}
+
+#[inline(always)]
+fn detail_mark(list: &HostList, what: u64, scope: Option<&'static str>, name: impl FnOnce() -> Cow<'static, str>) {
+    let count = list.zones.detail_marks.load(Ordering::Relaxed);
+    if count > PASS_DETAIL_LIMIT {
+        return;
+    }
+    let key = detail_key(what, scope);
+    if list.zones.key.load(Ordering::Relaxed) == key {
+        return;
+    }
+    // Recording a D3D12 command list is single-writer. Once details run out
+    // it takes no more optional timestamps until reset, even after an upscaler.
+    list.zones.detail_marks.store(count + 1, Ordering::Relaxed);
+    if count == PASS_DETAIL_LIMIT {
+        marked(&list.list, &list.zones, key, None, Cow::Borrowed(PASS_OVERFLOW));
+    } else {
+        marked(&list.list, &list.zones, key, scope, name());
+    }
+}
+
+#[inline(always)]
+fn profiler_mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
+    if !on() || (stage_times() && !times() && !larp_tracy::connected()) {
         return;
     }
     let scope = SCOPE.get();
@@ -291,7 +404,17 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 /// [`mark`] for work of the layer's own, by its name.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
-    mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
+    if stage_times() && stages::boundary(name) {
+        let scope = SCOPE.get();
+        let key = (name.as_ptr() as u64 ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
+        if list.zones.key.load(Ordering::Relaxed) != key {
+            marked(&list.list, &list.zones, key, scope, Cow::Borrowed(name));
+        }
+    } else if pass_times() && !times() && !larp_tracy::connected() {
+        detail_mark(list, name.as_ptr() as u64, None, || Cow::Borrowed(name));
+    } else {
+        profiler_mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
+    }
 }
 
 /// A mark of `zones`, the marks of `list`, open.
@@ -305,16 +428,18 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = stage_times() || times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
+            let extra = if lighting_times() { u32::from(LIGHTING_DETAIL_LIMIT) + 1 } else { 0 };
+            m.stamps = stamps(limit() as u32 + extra + 2);
             m.on = m.stamps.is_some();
         }
     }
     if !m.on {
         return;
     }
-    if m.marks.len() == limit() {
+    if m.marks.len() >= limit() + usize::from(zones.lighting_marks.load(Ordering::Relaxed)) {
+        m.truncated = true;
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -329,7 +454,7 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
-    if !on() {
+    if !on() && !stage_times() {
         return;
     }
     close_on(&list.list, &list.zones);
@@ -729,10 +854,19 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
+    sync_stages_landed(queue, list);
     if !on() {
         return;
     }
     landed_on(queue, &list.zones, sent);
+}
+
+/// Called only after the actual submission fence has completed, while the
+/// list and its timestamp buffer still belong to that submission.
+pub(crate) fn sync_stages_landed(queue: usize, list: &HostList) {
+    if stage_times() {
+        stages::landed(queue, &list.zones);
+    }
 }
 
 /// [`landed`] for a list whose marks are `zones`.
@@ -943,10 +1077,17 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
 pub(crate) fn report() {
+    if !times() && !stage_times() {
+        return;
+    }
+    let frames = FRAMES.swap(0, Ordering::Relaxed);
+    if stage_times() {
+        stages::report(frames);
+    }
     if !times() {
         return;
     }
-    let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let frames = frames.max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -1055,6 +1196,26 @@ pub(crate) fn report() {
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
+
+/// Group by the title shaders that produced the active host PSO. A PSO
+/// address is only used to suppress consecutive binds, never as a row label.
+fn lighting_name(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
+    if p.stages.is_empty() || p.stages.iter().any(|s| s.shader.hash.is_empty()) {
+        return Cow::Borrowed("lighting unlabelled");
+    }
+    let label = p.lighting_name.get_or_init(|| {
+        use std::fmt::Write;
+        let mut label = String::from(if p.compute { LIGHTING_DISPATCH } else { LIGHTING_DRAW });
+        for (index, stage) in p.stages.iter().enumerate() {
+            if index != 0 {
+                label.push_str(" + ");
+            }
+            write!(label, "{} {}", stage.shader.stage, stage.shader.hash).expect("writing to a String");
+        }
+        label
+    });
+    Cow::Owned(label.clone())
+}
 
 /// What a pipeline's work goes under: its programs, each by [`program`]
 /// and joined by " + ". Made once per pipeline and kept.

@@ -919,7 +919,12 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
+            Ok(list) => {
+                if crate::cardzones::stage_times() {
+                    crate::cardzones::own(&list, crate::cardzones::START);
+                }
+                Some(list)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "command lists: no host command list");
                 None

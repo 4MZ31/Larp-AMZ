@@ -2,6 +2,7 @@
 //! owns one of these contexts. The other generators retain their own paths.
 pub(crate) mod capture_log;
 mod stats;
+mod timing;
 use crate::dlssfg::ForStreamline;
 use crate::xell::{Module, Session};
 use std::ffi::c_void;
@@ -249,6 +250,7 @@ impl Drop for Context {
         {
             tracing::warn!(%why, "XeSS-FG queue drain before destruction failed");
         }
+        timing::collect();
         let code = unsafe { (self.api.destroy)(self.handle) };
         if code != 0 {
             tracing::warn!(code, "XeSS-FG context destruction failed");
@@ -463,12 +465,32 @@ impl Context {
         Ok(())
     }
 
-    pub(crate) fn present_start(&self, id: u32) {
+    pub(crate) fn present(
+        &mut self,
+        host: &crate::host::Host,
+        queue: &ID3D12CommandQueue,
+        swap_chain: &IDXGISwapChain3,
+        frame: u64,
+        id: u32,
+        requested: bool,
+    ) -> HRESULT {
+        let eligible = requested && self.enabled && matches!(self.prepared, Prepared::Tagged { id: tagged, .. } if tagged == id);
+        let mut sample = timing::begin(host, queue, eligible, frame);
+        self.present_start(id);
+        // SAFETY: the live proxy belongs to this presenter and context.
+        let result = unsafe { swap_chain.Present(0, crate::host::present_flags()) };
+        if let Some(probe) = sample.as_mut() { probe.end(); }
+        let confirmed = self.present_end(id, result, requested);
+        if let Some(probe) = sample.as_mut() { probe.confirm(confirmed); }
+        result
+    }
+
+    fn present_start(&self, id: u32) {
         if id != 0 {
             self.latency.present_start(id);
         }
     }
-    pub(crate) fn present_end(&mut self, id: u32, result: HRESULT, requested: bool) {
+    fn present_end(&mut self, id: u32, result: HRESULT, requested: bool) -> bool {
         if id != 0 {
             self.latency.present_end(id);
         }
@@ -488,7 +510,7 @@ impl Context {
                     stats::record_with_reason(stats::Outcome::Unverified, "dxgi_present_not_s_ok");
                 }
             }
-            return;
+            return false;
         }
         let mut status = PresentStatus::default();
         let code = unsafe { (self.api.status)(self.handle, &mut status) };
@@ -564,5 +586,6 @@ impl Context {
                 status.result, status.frames
             )));
         }
+        success
     }
 }

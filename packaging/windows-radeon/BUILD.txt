@@ -1,4 +1,10 @@
-LARP v1.2.4 AMD | Windows x64 | DLSS 4.5 SR | bêta 2
-Base LARP 54ec3f621ed846813bc04142a0d3478d4300eb0a + moteur d4r natif
-SHA-256 bin/larp.exe  d6135d74df57502e77f4b066829e769ea491dc4bab358f62e31a7aabba77c0b7
-Cargo release, LTO désactivée. d4r windows.11.30. Modèle M observé en jeu sur RX 7800 XT.
+Larp-AMZ v0.0.4 (Radeon v9) · Windows x64 · Standard PBR tiled lighting
+Source commit e3283e5a69d3f4e3affe4cd54848fa52082a3135
+SHA-256 bin/larp.exe 07c904b8997b4272eec2e092ef07c5eda7020b23c6e5980145a33416031d5bc4
+Rust 1.98.1 · cargo build --locked --offline --release -j 1 -p larp · LTO disabled
+FSR 4.1.2 Quality · 2560 × 1440 output · target 60 FPS · XeSS Frame Generation 2×
+XeSS SDK 3.0.2 · XeSS-FG 1.3.1.78 · XeLL 1.3.2.10
+Both launchers enable LARP_GPU_STAGE_TIMES, LARP_GPU_PASS_TIMES and LARP_GPU_LIGHTING_TIMES.
+Lighting signatures: 4096 tracked per queue/window, 128 most expensive listed; v7 GPU marker budget.
+SHA-256 bin/lighting-unit-w.gs.dxil d7268096efebccd96529ee993ef5bcfd01fbe00d7e2c7164ef97b5baea0d56e5
+Lighting pair: vertex 25ebc92075b62822 + pixel 48e74d16cbfa45e3 · Windows AMD · geometry shader for unit clip-space W

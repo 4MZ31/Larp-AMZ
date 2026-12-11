@@ -8,6 +8,8 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+pub(crate) mod lighting_probe;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
@@ -3000,12 +3002,12 @@ impl State {
 
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
-        self.prepare_for(list, indexed, false)
+    fn prepare(&mut self, list: &HostList, indexed: bool, geometry: lighting_probe::Geometry) -> bool {
+        self.prepare_for(list, indexed, false, Some(geometry))
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool, geometry: Option<lighting_probe::Geometry>) -> bool {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
@@ -3028,6 +3030,11 @@ impl State {
             return false;
         }
         self.targets_used(list);
+        if p.lighting_probe && crate::cardzones::profiling_lighting()
+            && let Some(geometry) = geometry
+        {
+            lighting_probe::sample(self, p, geometry);
+        }
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -3202,9 +3209,9 @@ impl State {
             self.set_again(list);
         }
         if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            crate::cardzones::mark(list, p, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
-            crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
+            crate::cardzones::mark(list, p, self.targets_key | 2, || self.targets_name());
         }
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
@@ -5005,7 +5012,7 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
+        let ran = self.prepare_for(list, false, true, None)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
@@ -6363,7 +6370,7 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
-        let ready = self.prepare(list, false);
+        let ready = self.prepare(list, false, lighting_probe::Geometry::Draw { vertices, instances });
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
@@ -6660,7 +6667,7 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
-        let ran = !lost && self.prepare(list, true);
+        let ran = !lost && self.prepare(list, true, lighting_probe::Geometry::Indexed { indices, instances });
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -6861,8 +6868,8 @@ impl State {
             (bounded, at)
         };
         let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            DRAW | INDEXED => self.prepare(list, kind == INDEXED, lighting_probe::Geometry::Indirect { indexed: kind == INDEXED, max, stride }),
+            MESH => self.prepare_for(list, false, true, None),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };

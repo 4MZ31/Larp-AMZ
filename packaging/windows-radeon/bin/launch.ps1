@@ -51,6 +51,9 @@ if ($opt['display_monitor'] -ne 'default' -and
 Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
 $env:LARP_CACHE_DIR = Join-Path $here 'cache'
 $env:LARP_DATA_DIR = Join-Path $here 'data'
+$env:LARP_GPU_STAGE_TIMES = '1'
+$env:LARP_GPU_PASS_TIMES = '1'
+$env:LARP_GPU_LIGHTING_TIMES = '1'
 $env:LARP_FRAME_RATE = $opt['frame_rate']
 if ($opt['display_monitor'] -ne 'default') { $env:LARP_DISPLAY_MONITOR = [string]$displayMonitor }
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'

@@ -1192,6 +1192,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
     }
+    // Both copies and their barriers are recorded. Keep the caller's later
+    // restoration of title resources outside the GPU capture interval.
+    crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
