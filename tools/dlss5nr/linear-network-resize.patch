@@ -1,0 +1,119 @@
+diff --git a/runtime/core/runtime.cpp b/runtime/core/runtime.cpp
+index 94ee5cc..6a37e4f 100644
+--- a/runtime/core/runtime.cpp
++++ b/runtime/core/runtime.cpp
+@@ -215,6 +215,7 @@ struct LinearSet {
+     NetworkControls controls;
+     std::atomic<int> ready{0};      // 0 being prepared, 1 usable, -1 could not be prepared
+     std::atomic<int> pending{0};    // evaluations queued on its images and not finished
++    std::atomic<bool> completion_logged{false};
+ };
+ constexpr int kLinearRing = 3;
+ 
+@@ -1581,6 +1582,19 @@ void linear_import(dlss5nr_context *c) {
+     c->log(2, "the linear mode waits for the network on the %s", c->lin_gpu ? "GPU" : "CPU");
+ }
+ 
++// Record the first confirmed evaluation for each network size allocation.
++void linear_log_completion(dlss5nr_context *c, LinearSet *set, uint64_t frame, uint64_t fence_value) {
++    if (set->completion_logged.load(std::memory_order_relaxed)) return;
++    if (fence_value) {
++        const uint64_t completed = c->lin_fence->GetCompletedValue();
++        // D3D12 reports UINT64_MAX when the device is removed.
++        if (completed == UINT64_MAX || completed < fence_value) return;
++    }
++    if (!set->completion_logged.exchange(true, std::memory_order_relaxed))
++        c->log(2, "NR inference completed: frame %llu, %ux%u, %s", (unsigned long long)frame,
++               set->width, set->height, fence_value ? "GPU fence completed" : "synchronous evaluation");
++}
++
+ void linear_thread_main(dlss5nr_context *c) {
+     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+     for (;;) {
+@@ -1630,6 +1644,7 @@ void linear_thread_main(dlss5nr_context *c) {
+         trace("network queued");
+         if (signalled && !linear_wait_cpu(c, job.after, event)) ok = false;
+         if (ok) {
++            if (signalled) linear_log_completion(c, job.set, job.frame, job.after);
+             c->evaluation_ms = (float)std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - began).count();
+         } else {
+@@ -1719,20 +1734,6 @@ LinearSet *linear_prepare(dlss5nr_context *c, uint32_t &nw, uint32_t &nh) {
+         std::lock_guard<std::mutex> guard(c->lock);
+         want = c->controls;
+     }
+-    if (c->lin_set && (nw != c->lin_set->width || nh != c->lin_set->height)) {
+-        if (c->lin_wanted_width != nw || c->lin_wanted_height != nh) {
+-            c->lin_wanted_width = nw;
+-            c->lin_wanted_height = nh;
+-            c->lin_wanted_since = now;
+-        }
+-        if (now - c->lin_wanted_since < kLinearSizeSettle) {
+-            nw = c->lin_set->width;
+-            nh = c->lin_set->height;
+-        }
+-    } else {
+-        c->lin_wanted_width = c->lin_wanted_height = 0;
+-    }
+-
+     if (c->lin_next) {
+         const int state = c->lin_next->ready;
+         if (state == 0) return nullptr;
+@@ -1748,6 +1749,22 @@ LinearSet *linear_prepare(dlss5nr_context *c, uint32_t &nw, uint32_t &nh) {
+             return nullptr;
+         }
+     }
++    // Debounce against the set this frame can actually run. A worker completion
++    // may have replaced the old dimensions since the preceding frame.
++    if (c->lin_set && (nw != c->lin_set->width || nh != c->lin_set->height)) {
++        if (c->lin_wanted_width != nw || c->lin_wanted_height != nh) {
++            c->lin_wanted_width = nw;
++            c->lin_wanted_height = nh;
++            c->lin_wanted_since = now;
++        }
++        if (now - c->lin_wanted_since < kLinearSizeSettle) {
++            nw = c->lin_set->width;
++            nh = c->lin_set->height;
++        }
++    } else {
++        c->lin_wanted_width = c->lin_wanted_height = 0;
++    }
++
+     if (!c->lin_set || c->lin_set->width != nw || c->lin_set->height != nh) {
+         if (!c->lin_set && c->lin_asked_at != std::chrono::steady_clock::time_point{} &&
+             now - c->lin_asked_at < kLinearRetry)
+@@ -1999,9 +2016,11 @@ DLSS5NR_API int dlss5nr_process_queue(dlss5nr_context *c, ID3D12CommandQueue *qu
+             if (ok) {
+                 const auto network_began = std::chrono::steady_clock::now();
+                 ok = c->network.evaluate(desc, error, true);
+-                if (ok)
++                if (ok) {
+                     c->evaluation_ms = (float)std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - network_began).count();
++                    linear_log_completion(c, set, c->frame, 0);
++                }
+             }
+         }
+         if (ok) {
+diff --git a/runtime/core/shaders.h b/runtime/core/shaders.h
+index 379fc48..a8f77ad 100644
+--- a/runtime/core/shaders.h
++++ b/runtime/core/shaders.h
+@@ -272,7 +272,7 @@ bool continues(float before, float now, float nearer, float farther)
+     float ratio = wb / max(wn, 1e-12);     // the distance now over the distance then
+     return ratio <= 1.0 + nearer && ratio * (1.0 + farther) >= 1.0;
+ }
+-
++)HLSL" R"HLSL(
+ // A depth into a half float and back, as the logarithm of its closeness: the same
+ // relative precision (about 2%) at any distance, a hand's breadth or kilometres off,
+ // where the depth itself would lose everything past a few hundred metres. The sky
+@@ -527,7 +527,7 @@ float3 without_halo(Texture2D<float4> residual, Texture2D<float4> edges, float2
+     if (count > 0.0) taken = max(taken, moved);
+     return count > 0.0 ? lerp(r, sum / count, moved) : r;
+ }
+-
++)HLSL" R"HLSL(
+ // ---- answers that are not this pixel's
+ //
+ // The game's motion vectors leave out some motion: whatever its vertex shaders move

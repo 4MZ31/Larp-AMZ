@@ -2183,6 +2183,35 @@ pub fn handle_window_message(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    let menu_open = crate::settings::is_open();
+    if menu_open && !REBIND_CAPTURING.load(Ordering::Relaxed) {
+        match message {
+            wm::WM_LBUTTONDOWN => {
+                let mut area = windows_sys::Win32::Foundation::RECT::default();
+                // SAFETY: hwnd belongs to this window procedure; area is writable.
+                if unsafe { wm::GetClientRect(hwnd, &mut area) } != 0 && area.right > 0 && area.bottom > 0 {
+                    let x = f32::from(lparam as i16) / area.right as f32;
+                    let y = f32::from((lparam >> 16) as i16) / area.bottom as f32;
+                    crate::settings::queue_pointer(crate::settings::Pointer::Click([x, y]));
+                }
+                return true;
+            }
+            wm::WM_MOUSEWHEEL => {
+                let delta = (wparam >> 16) as i16;
+                if delta != 0 {
+                    let action = if delta > 0 { crate::settings::UP } else { crate::settings::DOWN };
+                    crate::settings::queue_pointer(crate::settings::Pointer::Scroll(action));
+                }
+                return true;
+            }
+            wm::WM_SETCURSOR if lparam as u16 == wm::HTCLIENT as u16 => {
+                // SAFETY: IDC_ARROW names a shared system cursor.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                return true;
+            }
+            _ => {}
+        }
+    }
     if !mnk_enabled() {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
@@ -2214,7 +2243,6 @@ pub fn handle_window_message(
     } else {
         crate::mapmouse::is_map_active()
     };
-    let menu_open = crate::settings::is_open();
     if menu_open {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);

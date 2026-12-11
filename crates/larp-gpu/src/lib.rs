@@ -54,7 +54,11 @@ pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
+pub mod neural_rendering;
 pub mod slfg;
+mod xefg;
+pub use xefg::log_xess_session_end;
+mod xell;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;

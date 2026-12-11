@@ -969,6 +969,13 @@ pub fn shown_per_frame() -> u32 {
     if live() { FG_PER.load(Relaxed) } else { 1 }
 }
 
+/// How many intermediate frames the live Streamline backend currently allows.
+/// Until the first capability query, its switch accepts a single frame.
+pub(crate) fn max_generated() -> u32 {
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.as_ref().map_or(1, |s| s.most.max(1))
+}
+
 /// For the layer's menu: what Streamline does, or why it does not.
 pub(crate) fn status() -> Option<String> {
     if !backend_streamline() {

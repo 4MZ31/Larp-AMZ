@@ -285,7 +285,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// (`crate::list::detach_parts`): the waits of a part, then its host
 /// lists. [`release_held`] runs the queue's line as far as the values are
 /// there, now and whenever a submission has run.
-fn submit_cut(this: This, lists: &[This]) {
+fn submit_cut(this: This, lists: &[This], token: u64) {
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -316,7 +316,7 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
+        let (taken, order) = crate::list::detach(&lists[..first], token);
         host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
@@ -324,6 +324,7 @@ fn submit_cut(this: This, lists: &[This]) {
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
         host.execute(&now);
+        crate::dlssfg::published_sync(&lists[..first], token);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
         // one without the call, so the lists that run at once kept their
@@ -331,12 +332,8 @@ fn submit_cut(this: This, lists: &[This]) {
         // (one run: 3,143 of 15,942 tables refused in one frame).
         crate::list::tables_done(&lists[..first]);
     }
-    // An upscaler dispatch among them is the one the next present's frame
-    // generation goes by, whether its list runs now or is held at a wait:
-    // the present runs what the queues still hold before it shows anything.
-    crate::dlssfg::submitted(lists);
     if first < lists.len() {
-        let parts = crate::list::detach_parts(&lists[first..]);
+        let parts = crate::list::detach_parts(&lists[first..], token);
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::debug!(
@@ -439,7 +436,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, order, after) => {
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -488,6 +485,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             };
                             // They have run: their host lists are used again.
                             if ran {
+                                crate::list::publish_fg_inputs(&mut lists, &order, 0);
                                 crate::list::recycle(lists, &order);
                             }
                         }
@@ -756,6 +754,10 @@ extern "system" fn release(this: This) -> u32 {
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    execute_for(this, count, lists, 0);
+}
+
+fn execute_for(this: This, count: u32, lists: *const This, token: u64) {
     if lists.is_null() {
         return;
     }
@@ -772,11 +774,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
-            submit_cut(this, lists);
+            submit_cut(this, lists, token);
             return;
         }
         let kept = hold(this, || {
-            let (taken, order) = crate::list::detach(lists);
+            let (taken, order) = crate::list::detach(lists, token);
             Held::Run(taken, order, [0; 2])
         });
         // Diagnostics: the order submissions are made in, next to the
@@ -802,6 +804,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
         host.execute(&host_lists);
+        crate::dlssfg::published_sync(lists, token);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
@@ -836,8 +839,8 @@ const _: () = assert!(std::mem::size_of::<Plane>() == 72);
 const HDR10_COLOUR_SPACE: u32 = 12;
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
-extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
-    execute(this, count, lists);
+extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: u64, _flags: u32) {
+    execute_for(this, count, lists, token);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
 /// submissions are complete when they return, so it signals at once.
@@ -1239,6 +1242,7 @@ extern "system" fn present(
         &[]
     };
     let base = base_plane(all);
+    crate::dlssfg::begin_present(all.get(base).map_or(0, |plane| plane.token));
     if base != 0 {
         static ONCE: AtomicBool = AtomicBool::new(false);
         if !ONCE.swap(true, Ordering::Relaxed) {
@@ -1278,6 +1282,7 @@ extern "system" fn present(
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
+    crate::dlssfg::end_present();
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);

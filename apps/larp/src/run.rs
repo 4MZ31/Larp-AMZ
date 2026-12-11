@@ -283,6 +283,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    larp_hle::log_xess_session_end();
     println!("title exited with {code}");
     Ok(())
 }
@@ -420,6 +421,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     if !dlss::wanted() {
+        larp_hle::dlssfg::inputs_unavailable("upscaling disabled by LARP_UPSCALER");
         if let Some(mode) = mode {
             crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
         }
@@ -428,13 +430,13 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
         dlss::not_used(why);
+        larp_hle::dlssfg::inputs_unavailable(why);
         if let Some(mode) = mode {
             crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
         }
     };
     let Some(mode) = mode else {
-        println!("dlss           not used: no hooks for this build (the upscaler's pick)");
-        dlss::not_used("no hooks for this build (the upscaler's pick)");
+        not_used("no hooks for this build (the upscaler's pick)");
         return Ok(());
     };
     let imports = [
@@ -485,6 +487,8 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
+    } else {
+        larp_hle::dlssfg::inputs_unavailable("could not set up the upscaler mode hook");
     }
     Ok(())
 }

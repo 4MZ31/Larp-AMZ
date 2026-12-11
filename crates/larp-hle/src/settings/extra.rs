@@ -504,6 +504,7 @@ pub(super) fn restart() -> bool {
         Ok(_) => {
             println!("settings       menu: restarting");
             crate::modules::gameinput::shutdown();
+            larp_gpu::log_xess_session_end();
             std::process::exit(0);
         }
         Err(e) => {

@@ -3417,6 +3417,7 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     let _zone = larp_tracy::zone!("texture events: video planes written back");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    crate::xefg::capture_log::video_write();
     add(VIDEO_WRITEBACKS, 1);
     if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
         add(VIDEO_SAME_SET, 1);

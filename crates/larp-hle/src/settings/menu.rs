@@ -365,6 +365,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    let pointer = s.menu.open.then(super::look::take_pointer).flatten();
     let now = Instant::now();
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
@@ -495,6 +496,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            let _ = super::look::take_pointer();
             super::set_menu_open(true);
             s.menu.swallow = None;
             show(s);
@@ -527,7 +529,12 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         _ => {}
     }
-    if act != 0 {
+    if act == 0 && !classic(s)
+        && let Some(event) = pointer
+        && super::look::apply_pointer(s, event)
+    {
+        if s.menu.open { show(s); }
+    } else if act != 0 {
         act_on(s, act);
         if s.menu.open {
             show(s);
@@ -1231,7 +1238,7 @@ fn show_controls(s: &State) {
 
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
-fn show(s: &State) {
+fn show(s: &mut State) {
     if !classic(s) && super::look::show(s) {
         return;
     }

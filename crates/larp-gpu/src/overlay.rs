@@ -716,6 +716,15 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
+/// Map a normalized window position onto the full-size, centered painted panel.
+pub fn painted_point(width: u32, height: u32, point: [f32; 2]) -> [f32; 2] {
+    let (sx, sy) = squeeze_of(width, height);
+    [
+        width as f32 * (0.5 + (point[0] - 0.5) * 4096.0 / sx as f32),
+        height as f32 * (0.5 + (point[1] - 0.5) * 4096.0 / sy as f32),
+    ]
+}
+
 pub(crate) use copy::record;
 
 /// A painted picture blended over the back buffer by each pixel's alpha:

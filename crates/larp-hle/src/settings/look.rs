@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use larp_game::settings::{Page, When};
 
@@ -36,6 +36,82 @@ pub(super) struct Place {
     pub(super) choosing: Option<usize>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
+    /// Replaced for each menu view, so a click cannot use an earlier page's layout.
+    hits: Arc<Mutex<HitMap>>,
+}
+
+#[derive(Clone, Copy)]
+enum Hit {
+    Tab(usize),
+    Row(usize),
+    Value(usize),
+    Action(u32),
+}
+
+#[derive(Default)]
+struct HitMap {
+    size: (u32, u32),
+    targets: Vec<([f32; 4], Hit)>,
+}
+
+/// Mouse input arrives on the window thread; applying a setting belongs to the normal input poll.
+pub(crate) enum Pointer {
+    Click([f32; 2]),
+    Scroll(u32),
+}
+
+static POINTER: Mutex<Option<Pointer>> = Mutex::new(None);
+
+pub(crate) fn queue_pointer(event: Pointer) {
+    *POINTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(event);
+}
+
+pub(super) fn take_pointer() -> Option<Pointer> {
+    POINTER.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+pub(super) fn apply_pointer(s: &mut State, event: Pointer) -> bool {
+    if let Pointer::Scroll(action) = event {
+        act_on(s, action);
+        return true;
+    }
+    let Pointer::Click(point) = event else { return false };
+    let hit = {
+        let map = s.menu.look.hits.lock().unwrap_or_else(|e| e.into_inner());
+        if map.targets.is_empty() { return false; }
+        let [x, y] = larp_gpu::overlay::painted_point(map.size.0, map.size.1, point);
+        map.targets.iter().rev().find_map(|&([left, top, right, bottom], hit)| {
+            (left <= x && x < right && top <= y && y < bottom).then_some(hit)
+        })
+    };
+    let Some(hit) = hit else { return false };
+    s.menu.look.pad = false;
+    let tabs = tabs(s);
+    s.menu.look.row.resize(tabs.len(), 0);
+    let tab = s.menu.look.tab;
+    match hit {
+        Hit::Tab(i) => {
+            s.menu.look.tab = i;
+            s.menu.look.choosing = None;
+        }
+        Hit::Row(i) => {
+            let activate = s.menu.look.row[tab] == i;
+            s.menu.look.row[tab] = i;
+            s.menu.look.choosing = None;
+            if activate { act_on(s, CONFIRM); }
+        }
+        Hit::Value(i) => {
+            let items = rows(&tabs[tab]);
+            if let Some(&item) = items.get(s.menu.look.row[tab])
+                && values_of(s, &item).is_some_and(|(count, _)| i < count)
+            {
+                s.menu.look.choosing = None;
+                set_to(s, item, i);
+            }
+        }
+        Hit::Action(mask) => act_on(s, mask),
+    }
+    true
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -116,9 +192,24 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         ],
     ),
     (
+        "look.section.neural",
+        &[
+            ("look.section.neural", &["neural_rendering", "neural_scale", "neural_passes", "neural_network_preset"]),
+            (
+                "look.section.image",
+                &["neural_style", "neural_intensity", "neural_strength", "neural_color_strength", "neural_local_tone",
+                  "neural_local_structure", "neural_skin_structure", "neural_keep_local_tone"],
+            ),
+            (
+                "look.section.output",
+                &["neural_composition", "neural_max_ratio", "neural_encoding", "neural_exposure_mode", "neural_exposure"],
+            ),
+        ],
+    ),
+    (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
+            ("look.section.generation", &["frame_generator", "frame_generation", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
             ("look.section.latency", &["reflex", "antilag2"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
@@ -818,6 +909,18 @@ fn view(s: &State) -> View {
             let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
             options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
             let mut notes = Vec::new();
+            if matches!(opt.def.key, "frame_generator" | "frame_generation") {
+                let current = opt_of(s, "frame_generator").and_then(value_of).map(|v| v as u32);
+                // While browsing the generator list, describe the highlighted backend before committing it.
+                let which = match (opt.def.key, s.menu.look.choosing) {
+                    ("frame_generator", Some(index)) => index.checked_sub(1).map(|i| opt.def.choices[i].value as u32),
+                    _ => current,
+                };
+                notes.push(match larp_gpu::dlssfg::generator_capacity(which) {
+                    Ok(maximum) => larp_core::i18n::format("status.fg_most", &[&(maximum + 1)]),
+                    Err(reason) => larp_core::i18n::format("status.not_there", &[&reason]),
+                });
+            }
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
                 notes.push(larp_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
@@ -962,7 +1065,7 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
 
 /// Shows the menu as it stands in the new look, from the next present on.
 /// False if it cannot be (the caller shows the classic panel).
-pub(super) fn show(s: &State) -> bool {
+pub(super) fn show(s: &mut State) -> bool {
     if s.opts.is_empty() {
         return false;
     }
@@ -971,7 +1074,14 @@ pub(super) fn show(s: &State) -> bool {
     if paint(&v, 320, 180).is_none() {
         return false;
     }
-    larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
+    let hits = Arc::new(Mutex::new(HitMap::default()));
+    s.menu.look.hits = Arc::clone(&hits);
+    larp_gpu::overlay::show_painted(Arc::new(move |w, h| {
+        let mut map = HitMap { size: (w, h), targets: Vec::new() };
+        let picture = paint_targets(&v, w, h, &mut map.targets)?;
+        *hits.lock().unwrap_or_else(|e| e.into_inner()) = map;
+        Some(picture)
+    }));
     true
 }
 
@@ -1452,6 +1562,10 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
 
 /// The picture of `v` for an output `w` x `h`.
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+    paint_targets(v, w, h, &mut Vec::new())
+}
+
+fn paint_targets(v: &View, w: u32, h: u32, hits: &mut Vec<([f32; 4], Hit)>) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
@@ -1521,6 +1635,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         if x1 <= room0 - slant || x0 >= room1 + slant {
             continue;
         }
+        hits.push(([x0.max(room0), ty0, x1.min(room1), ty1], Hit::Tab(i)));
         let active = i == v.tab;
         let (hh, s) = (ty1 - ty0, slant);
         // Both sides lean as "/": the bottom further left than the top.
@@ -1566,6 +1681,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
         c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, WHITE, 1.0, true);
         c.text(kx - kw / 2.0, tmid, kname, kf, INK);
+        let action = if kname == key_l { PREV_PAGE } else { NEXT_PAGE };
+        hits.push(([kx - bw / 2.0, ty0, kx + bw / 2.0, ty1], Hit::Action(action)));
     }
 
     // The list: rows always 68 high (the list scrolls), a heading 68 high with 30 before it.
@@ -1615,6 +1732,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         match l {
             Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE),
             Line::Row { label, value, values, control, dim, pending } => {
+                hits.push(([geo.x(lx0), geo.y(y0), geo.x(lx1), geo.y(y1)], Hit::Row(counter.1 - 1)));
                 let picked = i == v.picked;
                 let ink = if picked { INK } else if *dim { DIM } else { WHITE };
                 if picked {
@@ -1667,10 +1785,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         hy += 18.0;
         c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, WHITE);
         hy += 40.0;
-        for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 960.0 {
-                break;
-            }
+        // Scroll long option lists so the row being chosen stays visible, even at large text sizes.
+        let visible = (((960.0 - hy) / 38.0).floor() as isize + 1).max(0) as usize;
+        let focus = v.choosing.unwrap_or_else(|| v.options.iter().position(|(_, active)| *active).unwrap_or(0));
+        let first = (focus + 1).saturating_sub(visible);
+        for (n, (o, current)) in v.options.iter().enumerate().skip(first).take(visible) {
+            hits.push(([geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0)], Hit::Value(n)));
             if v.choosing == Some(n) {
                 c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
                 c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
@@ -1701,7 +1821,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let foot_px = geo.px(30.0);
     let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
+        let end = right;
         right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
+        let mask = match key { 'A' => CONFIRM, 'B' => BACK, 'X' => RESET, 'Y' => RESET_ALL, _ => NEXT_PAGE };
+        hits.push(([right, geo.y(1008.0), end, geo.y(1064.0)], Hit::Action(mask)));
         right -= geo.s(36.0);
     }
     if let Some(note) = &v.foot_note {
@@ -1729,9 +1852,13 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             ty += 39.0;
         }
         let mut right = geo.x(1884.0);
-        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
-        right -= geo.s(36.0);
-        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+        hits.clear();
+        for (word, key, action) in [(&v.words.no, 'B', BACK), (&v.words.yes, 'A', CONFIRM)] {
+            let end = right;
+            right = foot_button(&mut c, geo, right, foot_mid, word, key, v.pad, foot_px);
+            hits.push(([right, geo.y(1008.0), end, geo.y(1064.0)], Hit::Action(action)));
+            right -= geo.s(36.0);
+        }
     }
     Some((w, h, c.finish()))
 }

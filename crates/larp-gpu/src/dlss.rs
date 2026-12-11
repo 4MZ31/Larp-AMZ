@@ -154,7 +154,20 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
+    let asked = ASKED_UPSCALER.load(Relaxed);
+    // Both LARP MVFG and Intel XeSS-FG take depth and motion from the SR dispatch.
+    // Use the available Radeon DLSS path if the requested FSR provider is missing.
+    if matches!(asked, DEFAULT | FSR)
+        && !ready(FSR)
+        && NGX.get().is_some_and(|ngx| ngx.windows_radeon)
+        && crate::dlssfg::radeon_sr_requested_for_fg()
+    {
+        return DLSS;
+    }
+    match asked {
+        DEFAULT if NGX.get().is_some_and(|ngx| ngx.manual_only) => {
+            if ready(FSR) { FSR } else { OWN }
+        }
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
@@ -728,6 +741,9 @@ pub(crate) struct Ngx {
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
     preset: u32,
+    // Native d4r can be ready for F10 without overriding the automatic upscaler.
+    manual_only: bool,
+    windows_radeon: bool,
     negate_jitter: bool,
 }
 
@@ -797,39 +813,43 @@ fn registry_text(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-/// Only initialize the optional Radeon runtime for an explicit DLSS choice
-/// on native Windows. Other choices keep the driver's NGX discovery.
-fn wants_d4r(amd: bool, wine: bool, asked: u32) -> bool {
-    amd && !wine && asked == DLSS
+/// Probe the native provider at startup so F10 can select it later. The legacy backend needs explicit opt-in.
+fn probe_d4r_dir(dir: &str, asked: u32) -> bool {
+    dir == "d4r-native" || asked == DLSS
 }
 
 #[cfg(test)]
 #[test]
-fn radeon_d4r_requires_an_explicit_windows_dlss_request() {
-    assert!(wants_d4r(true, false, DLSS));
-    assert!(!wants_d4r(false, false, DLSS));
-    assert!(!wants_d4r(true, true, DLSS));
+fn native_d4r_is_available_for_live_selection() {
     for asked in [DEFAULT, OWN, FSR, DITTO] {
-        assert!(!wants_d4r(true, false, asked));
+        assert!(probe_d4r_dir("d4r-native", asked));
+        assert!(!probe_d4r_dir("d4r", asked));
     }
+    assert!(probe_d4r_dir("d4r", DLSS));
 }
 
 /// Prefer the optional d4r runtime beside the executable when requested.
 /// Otherwise use the existing NGX discovery, including Wine's registry keys.
-fn load_core(d4r: bool) -> Result<(usize, String, &'static [Layout]), String> {
+fn load_core(radeon_windows: bool, asked: u32) -> Result<(usize, String, &'static [Layout], bool), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
     };
 
-    if d4r {
+    if radeon_windows {
         let exe = std::env::current_exe().map_err(|e| format!("cannot locate larp.exe for d4r: {e}"))?;
         // The native D3D12 engine and the earlier HIP runtime have different
         // layouts on disk. Keep each with its own matching models and DLLs.
+        // The combined package gives the SR shim its own module name.
+        // RedDuke loads its separate CUDA NGX host under the name nvngx.dll.
         for (dir, dll, layouts) in [
+            ("d4r-native", "larp-d4r-sr.dll", &LAYOUTS[..1]),
             ("d4r-native", "nvngx.dll", &LAYOUTS[..1]),
             ("d4r", "_nvngx.dll", &LAYOUTS[..]),
         ] {
+            if !probe_d4r_dir(dir, asked) {
+                continue;
+            }
             let path = exe.with_file_name(dir).join(dll);
             if !path.try_exists().map_err(|e| format!("{}: {e}", path.display()))? {
                 continue;
@@ -848,7 +868,7 @@ fn load_core(d4r: bool) -> Result<(usize, String, &'static [Layout]), String> {
                 let error = std::io::Error::last_os_error();
                 return Err(format!("cannot load d4r {}: {error}", path.display()));
             }
-            return Ok((module as usize, format!("{dir} {}", path.display()), layouts));
+            return Ok((module as usize, format!("{dir} {}", path.display()), layouts, true));
         }
     }
     let mut tried = Vec::new();
@@ -858,7 +878,7 @@ fn load_core(d4r: bool) -> Result<(usize, String, &'static [Layout]), String> {
         // SAFETY: a terminated path.
         let module = unsafe { LoadLibraryW(w.as_ptr()) };
         if !module.is_null() {
-            return Ok((module as usize, path, &LAYOUTS));
+            return Ok((module as usize, path, &LAYOUTS, false));
         }
         tried.push(path);
     }
@@ -974,8 +994,8 @@ fn preset_name(preset: u32) -> String {
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
-    let d4r = wants_d4r(host.is_amd(), crate::host::on_wine(), ASKED_UPSCALER.load(Relaxed));
-    let (module, core, layouts) = load_core(d4r)?;
+    let radeon_windows = host.is_amd() && !crate::host::on_wine();
+    let (module, core, layouts, manual_only) = load_core(radeon_windows, ASKED_UPSCALER.load(Relaxed))?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
     let allocate = export(module, c"NVSDK_NGX_D3D12_AllocateParameters")?;
@@ -1079,6 +1099,8 @@ pub fn prepare() -> Result<String, String> {
         release,
         layout,
         preset,
+        manual_only,
+        windows_radeon: radeon_windows,
         negate_jitter,
     });
     Ok(format!(
@@ -1099,6 +1121,7 @@ fn parse_negate_jitter(value: Option<&str>) -> bool {
 /// The title's mode pick went through the detour: `picked` is what the
 /// title's function gave, `answered` what the title is told.
 pub fn mode_picked(picked: u32, answered: u32) {
+    crate::xefg::capture_log::mode_picked(picked, answered);
     static SAID: AtomicBool = AtomicBool::new(false);
     if picked != answered && !SAID.swap(true, Relaxed) {
         tracing::debug!(picked, answered, "upscaler: the title's mode pick answered with FidelityFX in place of its own, run by DLSS or FSR");
@@ -1308,6 +1331,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         refused: Mutex::new(None),
         fsr,
     };
+    crate::dlssfg::xess_input_conventions(ctx.flags & FFX_DEPTH_INVERTED != 0, ctx.flags & FFX_MV_JITTERED != 0);
     tracing::info!(
         upscaler = name(upscaler),
         flags = format_args!("{:#x}", ctx.flags),
@@ -1582,6 +1606,15 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     crate::resource::host_resource(resource)
 }
 
+pub(crate) fn missing_input_reason(has_depth: bool, has_motion: bool) -> &'static str {
+    match (has_depth, has_motion) {
+        (false, false) => "sr_depth_and_motion_unavailable",
+        (false, true) => "sr_depth_unavailable",
+        (true, false) => "sr_motion_unavailable",
+        (true, true) => "sr_color_or_output_unavailable",
+    }
+}
+
 /// The output's host copy: the title hands its upscaler an output in the
 /// unordered access layout.
 fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
@@ -1607,21 +1640,22 @@ pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
 /// title's list stands.
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: evaluate");
-    if context.is_null() || desc.is_null() {
-        return FFX_PARAMETER;
-    }
-    if header_type(desc) != DISPATCH_UPSCALE {
-        once_unknown("dispatch", header_type(desc));
+    let kind = (!context.is_null() && !desc.is_null()).then(|| header_type(desc));
+    let import = crate::dlssfg::sr_import_call(kind.map(|k| k == DISPATCH_UPSCALE));
+    let Some(kind) = kind else { return FFX_PARAMETER; };
+    if kind != DISPATCH_UPSCALE {
+        once_unknown("dispatch", kind);
         return FFX_UNKNOWN_DESCTYPE;
     }
+    let title_list = read::<usize>(desc, 0x10) as This;
     // SAFETY: the title's slot, holding what `create_context` wrote.
     let ctx = unsafe { context.read() };
     if ctx.is_null() {
+        crate::dlssfg::capture_unavailable(title_list, "sr_null_context_handle");
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
-    let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
@@ -1636,6 +1670,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
+    import.title_reset(reset);
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -1682,7 +1717,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
-    let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    let Some(ngx) = NGX.get() else {
+        crate::dlssfg::capture_unavailable(title_list, "sr_api_unavailable");
+        return FFX_ERROR;
+    };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
@@ -1691,6 +1729,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+            let reason = missing_input_reason(found.1.is_some(), found.2.is_some());
+            crate::dlssfg::capture_unavailable(title_list, reason);
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -1747,6 +1787,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The context's share of a feature replaced goes outside the lock.
         drop(old);
         let Some(feature) = feature else {
+            crate::dlssfg::capture_unavailable(title_list, "sr_feature_unavailable");
             if made_here {
                 // A failed creation may have set heaps, a root signature or
                 // a pipeline of NGX's: the title's next draw sets its own.
@@ -1758,7 +1799,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
-        let (result, reset) = {
+        let (result, sr_reset) = {
             let _held = lock();
             if feature.history.skipped(dispatch) && !reset {
                 // Said for the first few: a release build counts resets nowhere else.
@@ -1798,7 +1839,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         list.hold(Box::new(feature));
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
-            RESETS.fetch_add(u64::from(reset), Relaxed);
+            RESETS.fetch_add(u64::from(sr_reset), Relaxed);
             code = FFX_OK;
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
@@ -1813,7 +1854,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     upscale,
                     vectors_scale: scale,
                     jitter,
-                    reset,
+                    reset: sr_reset,
+                    title_reset: reset,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
@@ -1822,11 +1864,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
         } else {
+            crate::dlssfg::capture_unavailable(title_list, "sr_dispatch_failed");
             once_failed("evaluating", result);
         }
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {
+        crate::dlssfg::capture_unavailable(title_list, "sr_host_list_unavailable");
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {

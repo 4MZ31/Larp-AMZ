@@ -165,7 +165,7 @@ fn wanted() -> bool {
 ///   for (`slfg::live() && dlssfg::asked_count() != 0`), since that backend
 ///   generates at each present without a count of ours.
 fn fg_enabled() -> bool {
-    crate::dlssfg::generated_each() != 0
+    crate::xell::enabled() || crate::dlssfg::generated_each() != 0
         || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
 }
 
@@ -238,9 +238,9 @@ pub fn tick_start() {
     if !wanted && GIVEN.load(Relaxed) != MODE_ON {
         return;
     }
+    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     let run = should_run(wanted, fg_enabled());
     let mode = if run { MODE_ON } else { MODE_OFF };
-    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     let given = GIVEN.load(Relaxed);
     // Off, and the driver already knows (or was never told): nothing more
     // to say.

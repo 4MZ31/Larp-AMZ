@@ -102,10 +102,10 @@ const fn version<T>() -> u32 {
     size_of::<T>() as u32 | 1 << 16
 }
 
-/// `NV_LATENCY_MARKER_TYPE`.
-#[derive(Clone, Copy)]
+/// Shared NV_LATENCY_MARKER_TYPE / xell_latency_marker_type_t values.
+#[derive(Clone, Copy, Debug)]
 #[repr(u32)]
-enum Kind {
+pub(crate) enum Kind {
     SimulationStart = 0,
     SimulationEnd = 1,
     SubmitStart = 2,
@@ -170,8 +170,13 @@ pub fn status() -> String {
 /// The mode asked for; at least on while Streamline generates frames,
 /// which needs Reflex.
 fn wanted_now() -> u8 {
+    if crate::xell::registered() || crate::xell::enabled() { return Mode::Off as u8; }
     let wanted = WANTED.load(Relaxed);
     if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+}
+
+pub(crate) fn yield_to_xell() {
+    give(Mode::Off as u8);
 }
 
 fn api() -> Option<&'static Api> {
@@ -187,6 +192,7 @@ fn api() -> Option<&'static Api> {
 fn give(wanted: u8) {
     static GIVING: Mutex<()> = Mutex::new(());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let wanted = if crate::xell::registered() || crate::xell::enabled() { Mode::Off as u8 } else { wanted };
     if GIVEN.load(Relaxed) == wanted {
         return;
     }
@@ -346,7 +352,25 @@ static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-fn mark(api: &Api, frame: u64, kind: Kind) {
+enum Timing {
+    Reflex(&'static Api),
+    XeLL(std::sync::Arc<crate::xell::Clock>),
+}
+fn timing() -> Option<Timing> {
+    api().map(Timing::Reflex).or_else(|| crate::xell::clock().map(Timing::XeLL))
+}
+
+fn mark(timing: &Timing, frame: u64, kind: Kind) {
+    let api = match timing {
+        Timing::XeLL(clock) => {
+            // The Intel presenter brackets its actual proxy Present directly.
+            if !matches!(kind, Kind::PresentStart | Kind::PresentEnd) {
+                clock.mark(frame, kind);
+            }
+            return;
+        }
+        Timing::Reflex(api) => api,
+    };
     if api.streamline {
         if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
             REFUSED.fetch_add(1, Relaxed);
@@ -385,9 +409,14 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
-    let Some(api) = api() else { return };
+    crate::xefg::capture_log::game_tick();
+    let Some(timing) = timing() else { return };
     let frame = number();
-    if sleep_enabled() {
+    if let Timing::XeLL(clock) = &timing {
+        let started = clock.sleep(frame) && clock.mark(frame, Kind::SimulationStart);
+        TICK.store(if started { frame } else { 0 }, Relaxed);
+        return;
+    } else if let Timing::Reflex(api) = &timing && sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -402,7 +431,7 @@ pub fn tick_begin() {
         slept(before.elapsed().as_micros() as u64);
     }
     TICK.store(frame, Relaxed);
-    mark(api, frame, Kind::SimulationStart);
+    mark(&timing, frame, Kind::SimulationStart);
 }
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
@@ -416,9 +445,9 @@ fn slept(us: u64) {
 pub fn tick_end() {
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
-        && let Some(api) = api()
+        && let Some(timing) = timing()
     {
-        mark(api, frame, Kind::SimulationEnd);
+        mark(&timing, frame, Kind::SimulationEnd);
     }
 }
 
@@ -442,7 +471,7 @@ pub fn frame_posted(token: u64) {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
         return;
     }
-    if !ACTIVE.load(Relaxed) {
+    if !ACTIVE.load(Relaxed) && !crate::xell::registered() {
         return;
     }
     let frame = if built != 0 { (built, true) } else { (number(), false) };
@@ -457,24 +486,37 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
-    let Some(api) = api() else { return };
+    let Some(timing) = timing() else { return };
     let frame = {
         let mut submitting = submitting();
         let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
         submitting.current = Some(frame);
-        frame.0
+        frame
     };
-    mark(api, frame, Kind::SubmitStart);
+    if matches!(&timing, Timing::XeLL(_)) && !frame.1 { return; }
+    mark(&timing, frame.0, Kind::SubmitStart);
 }
 
 /// The title presents: the frame its submission ends and its present
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
-    let Some(api) = api() else { return 0 };
+    let Some(timing) = timing() else {
+        PRESENTING.store(0, Relaxed);
+        return 0;
+    };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    // A replayed/loading-screen frame may have no simulation or submit marker.
+    // The proxy presents it normally until a complete timing sequence is available.
+    if let Timing::XeLL(clock) = &timing {
+        if !ticked || !clock.mark(frame, Kind::SubmitEnd) {
+            PRESENTING.store(0, Relaxed);
+            return 0;
+        }
+    } else {
+        mark(&timing, frame, Kind::SubmitEnd);
+        mark(&timing, frame, Kind::PresentStart);
+    }
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-    mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
     frame
 }
@@ -484,15 +526,21 @@ pub(crate) fn present_begin() -> u64 {
 static PRESENTING: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn presenting() -> u64 {
-    if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
+    let frame = PRESENTING.load(Relaxed);
+    if let Some(clock) = crate::xell::clock() {
+        // The proxy can be replaced between present_begin and the actual
+        // host Present. Only tag frames submitted through this exact clock.
+        return u64::from(clock.present_id(frame).unwrap_or(0));
+    }
+    if ACTIVE.load(Relaxed) { frame } else { 0 }
 }
 
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
     if frame != 0
-        && let Some(api) = api()
+        && let Some(timing) = timing()
     {
-        mark(api, frame, Kind::PresentEnd);
+        mark(&timing, frame, Kind::PresentEnd);
     }
 }
 

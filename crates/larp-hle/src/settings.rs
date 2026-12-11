@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
+pub(crate) use look::{Pointer, queue_pointer};
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
     input_with_state, is_open,
@@ -74,6 +75,12 @@ impl Opt {
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
         match self.def.when {
+            When::Now if self.def.target == Target::FrameGenerator
+                && self.wanted.is_some_and(|i| self.def.choices[i].text == "xess")
+                && !larp_gpu::dlssfg::xess_swapchain_ready() =>
+            {
+                When::Start("XeSS-FG needs the Intel presentation swapchain, created at startup")
+            }
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
             {
@@ -111,7 +118,7 @@ impl Opt {
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = larp_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => {
+                    Target::Upscaler => {
                         larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
                     }
                     _ => display_choice(self.def.target, ours),
@@ -257,8 +264,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // Neural rendering settings are controlled by F10 and settings.ini.
+        Target::NeuralRendering | Target::NeuralStrength | Target::NeuralColorStrength | Target::NeuralScale | Target::NeuralPasses | Target::NeuralParameter(_) => None,
         // A strength from 0 to 1, or off.
         Target::Sharpening => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
@@ -342,6 +352,12 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::NeuralRendering => larp_gpu::neural_rendering::set_enabled(value == Some(1.0)),
+        Target::NeuralStrength => larp_gpu::neural_rendering::set_strength(value.unwrap_or(1.0) as f32),
+        Target::NeuralColorStrength => larp_gpu::neural_rendering::set_color_strength(value.unwrap_or(1.0) as f32),
+        Target::NeuralScale => larp_gpu::neural_rendering::set_scale(value.unwrap_or(0.5) as f32),
+        Target::NeuralParameter(name) => larp_gpu::neural_rendering::set_advanced(name, value.map(|v| v as f32)),
+        Target::NeuralPasses => larp_gpu::neural_rendering::set_passes(value.unwrap_or(1.0) as u32),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
@@ -364,6 +380,17 @@ fn ours(target: Target, value: Option<f64>) {
 }
 
 fn display_choice(target: Target, text: &str) -> String {
+    if target == Target::FrameGenerator {
+        let name = match text {
+            "dlss" => Some("DLSS"),
+            "fsr" => Some("FSR"),
+            "mvfg" => Some("MVFG"),
+            "ditto" => Some("DittoSR"),
+            "xess" => Some("Intel XeSS-FG"),
+            _ => None,
+        };
+        if let Some(name) = name { return name.to_owned(); }
+    }
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
@@ -398,6 +425,9 @@ fn ours_status(target: Target) -> String {
         Target::AntiLag2 => larp_gpu::antilag::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::NeuralRendering | Target::NeuralStrength | Target::NeuralColorStrength | Target::NeuralScale | Target::NeuralPasses | Target::NeuralParameter(_) => {
+            larp_gpu::neural_rendering::status()
+        }
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -890,6 +920,12 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::AntiLag2
             | Target::Upscaler
+            | Target::NeuralRendering
+            | Target::NeuralStrength
+            | Target::NeuralColorStrength
+            | Target::NeuralScale
+            | Target::NeuralParameter(_)
+            | Target::NeuralPasses
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -937,6 +973,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::AntiLag2
             | Target::Upscaler
+            | Target::NeuralRendering
+            | Target::NeuralStrength
+            | Target::NeuralColorStrength
+            | Target::NeuralScale
+            | Target::NeuralParameter(_)
+            | Target::NeuralPasses
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale

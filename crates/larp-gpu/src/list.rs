@@ -263,10 +263,23 @@ pub(crate) fn with_recording<R>(
 /// commands name, kept until it has run.
 pub(crate) struct Detached {
     host: crate::host::HostList,
+    /// On the recording's final part, after every copy it contains.
+    fg: Option<Box<crate::dlssfg::Capture>>,
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
     _state: Option<crate::draw::State>,
+}
+
+/// Publish accepted recordings in actual host submission order. A list named
+/// more than once contributes its capture at its last execution in this batch.
+pub(crate) fn publish_fg_inputs(lists: &mut [Detached], order: &[usize], compute_fence: u64) {
+    for (at, &index) in order.iter().enumerate() {
+        let entry = &mut lists[index];
+        if entry.fg.is_some() && !order[at + 1..].contains(&index) && let Some(capture) = entry.fg.take() {
+            crate::dlssfg::published(capture, compute_fence);
+        }
+    }
 }
 
 impl Detached {
@@ -355,7 +368,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut to_idle = Vec::with_capacity(lists.len());
         let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
         let mut projected = idle_len;
-        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+        for (i, Detached { host, _uploads, _state, .. }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
                 state.clear();
                 states.push(state);
@@ -400,7 +413,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { host, _uploads, _state, .. }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
@@ -667,7 +680,7 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// shortcut: a list the submission names a second time runs again only if
 /// it has no wait and its host lists are in the entry being filled;
 /// otherwise the second naming is dropped (logged once).
-pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+pub(crate) fn detach_parts(lists: &[This], token: u64) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
@@ -714,6 +727,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     part.waits,
                     Detached {
                         host: part.host,
+                        fg: None,
                         _uploads: Vec::new(),
                         _state: None,
                     },
@@ -724,6 +738,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             gate,
             Detached {
                 host,
+                fg: crate::dlssfg::take_recording(this, token),
                 _uploads: uploads,
                 _state: Some(state),
             },
@@ -773,7 +788,7 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// and which of them run in what order. A list cut at its bottom-of-pipe
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
-pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+pub(crate) fn detach(lists: &[This], token: u64) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<Detached> = Vec::new();
     // The lists taken, with the places of their host lists in `taken`.
     let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
@@ -805,6 +820,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
+                fg: None,
                 _uploads: Vec::new(),
                 _state: None,
             });
@@ -812,6 +828,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         places.push(taken.len());
         taken.push(Detached {
             host,
+            fg: crate::dlssfg::take_recording(this, token),
             _uploads: uploads,
             _state: Some(state),
         });

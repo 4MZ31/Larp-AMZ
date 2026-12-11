@@ -420,10 +420,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
     let Some(runtime) = ctx.runtime.clone() else {
+        crate::dlssfg::capture_unavailable(title_list, "sr_context_unavailable");
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
-    let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
+    let Some(api) = ffx::api(runtime.library) else {
+        crate::dlssfg::capture_unavailable(title_list, "sr_api_unavailable");
+        return ffx::ERROR;
+    };
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -475,6 +479,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
         } else {
+            let reason = crate::dlss::missing_input_reason(host[1].is_some(), host[2].is_some());
+            crate::dlssfg::capture_unavailable(title_list, reason);
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -485,15 +491,19 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
-        }
-        let Some(result) = result else { return };
+        let restore_title_states = || {
+            for &(i, from, to) in &moved {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+            }
+        };
+        let Some(result) = result else { restore_title_states(); return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
+            restore_title_states();
+            crate::dlssfg::capture_unavailable(title_list, "sr_dispatch_failed");
             once_failed("dispatching", result);
             crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             return;
@@ -513,6 +523,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 vectors_scale: title.vectors_scale,
                 jitter: title.jitter,
                 reset: title.reset != 0,
+                title_reset: title.reset != 0,
                 planes: title.planes,
                 fov: title.fov,
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
@@ -520,9 +531,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
             },
         );
+        // Both depth and motion are still in the read layouts prepared for
+        // the upscaler, where the layer also permits COPY_SOURCE.
+        restore_title_states();
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {
+        crate::dlssfg::capture_unavailable(title_list, "sr_host_list_unavailable");
         SKIPPED.fetch_add(1, Relaxed);
     }
     code

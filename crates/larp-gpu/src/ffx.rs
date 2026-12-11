@@ -23,6 +23,7 @@
 //! the queues; `reload_key=0`, `toggle_key=0`: F9 and F10 are the layer's).
 
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows::core::Interface;
@@ -292,10 +293,6 @@ pub fn backend() -> Option<BackendDx12> {
     Some(BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: host.device.as_raw() })
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
-}
-
 fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     // SAFETY: a loaded module and a terminated name.
@@ -308,7 +305,12 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 /// The versions the runtime offers on the host device for an effect,
 /// newest first as the runtime lists them: (id, name).
 pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
-    let (Some(api), Some(host)) = (api(library), crate::host::host()) else { return Vec::new() };
+    query_versions(library, create_desc_type).unwrap_or_default()
+}
+
+fn query_versions(library: Library, create_desc_type: u64) -> Result<Vec<(u64, String)>, String> {
+    let api = api(library).ok_or("no FidelityFX runtime")?;
+    let host = crate::host::host().ok_or("no host D3D12 device")?;
     let mut count = 0u64;
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),
@@ -319,18 +321,23 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
         names: std::ptr::null_mut(),
     };
     // SAFETY: the runtime's query with no context; it writes the count.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 {
-        return Vec::new();
+    let result = unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) };
+    if result != OK {
+        return Err(format!("ffxQuery(GET_VERSIONS count) returned {result}"));
+    }
+    if count == 0 {
+        return Ok(Vec::new());
     }
     let mut ids = vec![0u64; count as usize];
     let mut names = vec![std::ptr::null::<u8>(); count as usize];
     q.ids = ids.as_mut_ptr();
     q.names = names.as_mut_ptr();
     // SAFETY: arrays of `count` entries, as the first call said.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK {
-        return Vec::new();
+    let result = unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) };
+    if result != OK {
+        return Err(format!("ffxQuery(GET_VERSIONS list) returned {result}"));
     }
-    ids.iter()
+    Ok(ids.iter()
         .zip(&names)
         .take(count as usize)
         .map(|(&id, &name)| {
@@ -342,7 +349,7 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
             };
             (id, text)
         })
-        .collect()
+        .collect())
 }
 
 /// The version a made context runs, as the runtime names it.
@@ -367,53 +374,47 @@ pub fn prepare(library: Library) -> Result<String, String> {
     ANSWER[library.index()].get_or_init(|| load(library)).clone()
 }
 
-/// Resolves `<exe_dir>\<dir_name>` as a fallback folder beside `larp.exe`.
-fn beside_exe(dir_name: &str) -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("the executable's folder is not known ({e})"))?;
-    let beside = exe.parent().map(|d| d.join(dir_name)).ok_or("the executable has no folder")?;
-    Ok(beside.display().to_string())
+/// Absolute effect directory, including when a launcher supplies a relative path.
+fn library_folder(library: Library) -> Result<PathBuf, String> {
+    let (variable, fallback) = match library {
+        Library::Amd => ("LARP_FSR_PATH", "fsr"),
+        Library::Ditto => ("LARP_DITTOSR_PATH", "dittosr"),
+    };
+    if let Some(path) = std::env::var_os(variable).filter(|p| !p.to_string_lossy().trim().is_empty()) {
+        return std::path::absolute(path).map_err(|e| format!("{variable}: {e}"));
+    }
+    std::env::current_exe().map(|exe| exe.with_file_name(fallback)).map_err(|e| e.to_string())
 }
 
-/// The DLL to load for `library`, or why there is none to look for.
-fn library_path(library: Library) -> Result<String, String> {
-    let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
-    match library {
-        Library::Amd => {
-            let folder = match named("LARP_FSR_PATH") {
-                Some(folder) => folder,
-                None => beside_exe("fsr")?,
-            };
-            let dll = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
-            if named("LARP_FSR_PATH").is_none() && !std::path::Path::new(&dll).is_file() {
-                return Err("LARP_FSR_PATH unset (and no fsr\\ folder beside the executable)".to_owned());
-            }
-            Ok(dll)
-        }
-        Library::Ditto => {
-            let folder = match named("LARP_DITTOSR_PATH") {
-                Some(folder) => folder,
-                None => beside_exe("dittosr")?,
-            };
-            Ok(format!(r"{}\amd_fidelityfx_dx12.dll", folder.trim_end_matches(['\\', '/'])))
-        }
+/// One owned Win32 module reference. Once installed, the loader and its
+/// selected siblings remain loaded for the lifetime of the cached API.
+struct Module(usize);
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        // SAFETY: exactly one successful LoadLibraryExW acquired this reference.
+        unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0 as _) };
     }
 }
 
-fn load(library: Library) -> Result<String, String> {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    crate::host::host().ok_or("no host D3D12 device")?;
-    let path = library_path(library)?;
-    if !std::path::Path::new(&path).is_file() {
-        return Err(format!("no {path}"));
+fn load_module(path: &Path) -> Result<Module, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
+    };
+    let w: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: NUL-terminated absolute path. Its siblings, application dependencies
+    // and system libraries can resolve imports without changing the process path.
+    let handle = unsafe {
+        LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+    };
+    if handle.is_null() {
+        return Err(format!("{}: {}", path.display(), std::io::Error::last_os_error()));
     }
-    let w = wide(&path);
-    // SAFETY: a terminated path. The altered search finds the effect
-    // libraries the loader loads from its own folder.
-    let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
-    if module.is_null() {
-        return Err(format!("{path} could not be loaded"));
-    }
-    let module = module as usize;
+    Ok(Module(handle as usize))
+}
+
+fn exports(module: usize) -> Result<Api, String> {
     let (create, destroy, configure, query, dispatch) = (
         export(module, c"ffxCreateContext")?,
         export(module, c"ffxDestroyContext")?,
@@ -431,19 +432,53 @@ fn load(library: Library) -> Result<String, String> {
             dispatch: std::mem::transmute::<usize, Dispatch>(dispatch),
         }
     };
-    let _ = API[library.index()].set(api);
-    let names = |kind| {
-        let v: Vec<String> = versions(library, kind).into_iter().map(|(_, name)| name).collect();
-        if v.is_empty() { "none".to_owned() } else { v.join(", ") }
+    Ok(api)
+}
+
+fn load(library: Library) -> Result<String, String> {
+    crate::host::host().ok_or("no host D3D12 device")?;
+    let folder = library_folder(library)?;
+    let mut modules = Vec::new();
+    let mut effects = Vec::new();
+    let name = match library {
+        Library::Amd => {
+            // AMD's loader first looks for effects already loaded by name. Older
+            // loaders otherwise look beside the executable, outside our fsr folder.
+            for effect in ["amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"] {
+                let path = folder.join(effect);
+                match load_module(&path) {
+                    Ok(module) => {
+                        modules.push(module);
+                        effects.push(format!("preloaded {}", path.display()));
+                    }
+                    Err(why) => effects.push(format!("could not preload {why}")),
+                }
+            }
+            "amd_fidelityfx_loader_dx12.dll"
+        }
+        Library::Ditto => "amd_fidelityfx_dx12.dll",
+    };
+    let path = folder.join(name);
+    let module = load_module(&path)?;
+    let table = exports(module.0).map_err(|why| format!("{}: {why}", path.display()))?;
+    modules.push(module);
+    // The API is installed only once, under prepare's OnceLock. Its callbacks
+    // and all its contexts share this loader, including driver version overrides.
+    let _ = API[library.index()].set(table);
+    for module in modules {
+        std::mem::forget(module);
+    }
+    let names = |kind| match query_versions(library, kind) {
+        Ok(v) if v.is_empty() => "none".to_owned(),
+        Ok(v) => v.into_iter().map(|(_, name)| name).collect::<Vec<_>>().join(", "),
+        Err(why) => why,
     };
     let upscaler = names(CREATE_UPSCALE);
     match library {
-        Library::Amd => {
-            let framegeneration = names(CREATE_FRAMEGENERATION);
-            Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
-        }
-        // (DittoSR lists no frame generation versions: its own context is
-        // made where its ini has `frame_gen=1`.)
-        Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+        Library::Amd => Ok(format!(
+            "FidelityFX loader {}; {}; upscaler versions {upscaler}; frame generation versions {}",
+            path.display(), effects.join("; "), names(CREATE_FRAMEGENERATION),
+        )),
+        Library::Ditto => Ok(format!("DittoSR {}; upscaler versions {upscaler}", path.display())),
     }
 }
