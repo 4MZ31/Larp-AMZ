@@ -477,11 +477,17 @@ impl Context {
         let eligible = requested && self.enabled && matches!(self.prepared, Prepared::Tagged { id: tagged, .. } if tagged == id);
         let mut sample = timing::begin(host, queue, eligible, frame);
         self.present_start(id);
+        let started = crate::cardzones::stage_times().then(std::time::Instant::now);
         // SAFETY: the live proxy belongs to this presenter and context.
         let result = unsafe { swap_chain.Present(0, crate::host::present_flags()) };
+        let elapsed = started.map(|start| start.elapsed());
         if let Some(probe) = sample.as_mut() { probe.end(); }
         let confirmed = self.present_end(id, result, requested);
         if let Some(probe) = sample.as_mut() { probe.confirm(confirmed); }
+        if let Some(elapsed) = elapsed {
+            // Use the same observation clock as the submission and relay peaks.
+            crate::host::waits::xess_present(crate::frame::current(), elapsed.as_micros() as u64, confirmed);
+        }
         result
     }
 

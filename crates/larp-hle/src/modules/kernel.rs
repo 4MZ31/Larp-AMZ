@@ -239,6 +239,7 @@ pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::gameinput::shutdown();
     larp_gpu::log_xess_session_end();
+    larp_gpu::finish_gpu_reports();
     host::exit(code)
 }
 
@@ -325,6 +326,9 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         larp_gpu::log_xess_session_end();
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
+        if code == 0 {
+            larp_gpu::finish_gpu_reports();
+        }
     }
     host::terminate_process(process, code)
 }

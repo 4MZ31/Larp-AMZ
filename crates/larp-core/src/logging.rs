@@ -76,3 +76,15 @@ pub fn init() {
         )
         .try_init();
 }
+
+/// Formats a dedicated diagnostic stream with the same timestamps and field
+/// layout as the main log. This dispatch belongs to the worker that owns the
+/// file, so its writes never take the standard error writer's lock.
+pub fn file_dispatch(file: std::fs::File) -> tracing::Dispatch {
+    tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(file)
+            .finish(),
+    )
+}

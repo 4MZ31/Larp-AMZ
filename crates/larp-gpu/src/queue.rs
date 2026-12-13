@@ -1174,6 +1174,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    crate::host::waits::enter_present();
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
@@ -1204,7 +1205,11 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
+    let release = crate::cardzones::stage_times().then(std::time::Instant::now);
     release_held_at_present(crate::host::late());
+    if let Some(start) = release {
+        crate::host::waits::released(start.elapsed());
+    }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();

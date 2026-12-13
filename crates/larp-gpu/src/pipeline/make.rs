@@ -40,18 +40,25 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+// Most listed graphics recipes only warm their disk blobs. Keep the PSO and
+// its stage metadata out of the recipe until we actually retain it. Once
+// published it lives as long as Pending, including through the last GPU use.
+type PipelineSlot = OnceLock<Option<Box<HostPipeline>>>;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
-    shaders: Vec<Arc<Shader>>,
+    // Immutable even for disk-only recipes. Drop the spare capacity and
+    // the capacity word on each of the tens of thousands of recipes.
+    shaders: Box<[Arc<Shader>]>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     /// The worker making it now, as its index plus one; 0 while no worker
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
     /// priority a thread that waits for it raises ([`boost_maker`]).
     maker: AtomicU32,
-    made: OnceLock<Option<HostPipeline>>,
+    made: PipelineSlot,
     /// What identifies it across runs (shader containers and state).
-    key: String,
+    key: Arc<str>,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
     /// It was made with nothing asking for it and released
@@ -95,12 +102,12 @@ impl Pending {
     ) -> Pending {
         let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
         Pending {
-            shaders,
+            shaders: shaders.into_boxed_slice(),
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
-            key,
+            key: key.into(),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
@@ -121,7 +128,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
-            key: quad_key(&base.key),
+            key: quad_key(&base.key).into(),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
@@ -277,7 +284,7 @@ impl Pending {
             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
-            let _ = self.made.set(made);
+            let _ = self.made.set(made.map(Box::new));
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -320,7 +327,7 @@ impl Pending {
 
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
-        matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+        matches!(self.shaders.as_ref(), [only] if only.stage == "compute")
     }
 
 
@@ -467,9 +474,13 @@ fn refresh_drawn_commit_guard() {
     if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
-    {
+    if let Some(commit) = SystemCommit::sample() {
+        observe_drawn_commit(&commit);
+    }
+}
+
+fn observe_drawn_commit(commit: &SystemCommit) {
+    if drawn_commit_headroom_low(commit.headroom()) {
         DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -488,6 +499,11 @@ fn drawn_before(key: &str) -> bool {
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
+            if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+                // The guard stays latched. Avoid reading and pinning a set
+                // we cannot use, even on the first lookup that tripped it.
+                return HashSet::new();
+            }
             let drawn = super::created::drawn();
             tracing::info!(
                 count = drawn.len(),
@@ -559,7 +575,10 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+    keep_drawn_pipelines_enabled()
+        && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+        && drawn_before(key)
+        && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -583,6 +602,7 @@ fn keep_graphics_pipelines() -> bool {
 struct SystemCommit {
     used: u64,
     limit: u64,
+    physical_available: u64,
 }
 
 impl SystemCommit {
@@ -600,6 +620,7 @@ impl SystemCommit {
         Some(Self {
             used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
             limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
+            physical_available: (info.PhysicalAvailable as u64).saturating_mul(info.PageSize as u64),
         })
     }
 
@@ -661,12 +682,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        let budget = pipeline_wait_budget();
+        if budget.is_none() && claim_released_warm(p) {
+            wait_for(p, frame, true);
+            return p.made.get()?.as_deref();
+        }
         start(p, REQUESTED);
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
             p.dropped_once.load(Ordering::Relaxed),
-            pipeline_wait_budget(),
+            budget,
             quad_variant_waits(),
         ) {
             BudgetedWait::SkipQuadVariant => {
@@ -686,7 +712,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             BudgetedWait::DefaultPath => {
                 if waits_for_all() {
-                    wait_for(p, frame);
+                    wait_for(p, frame, false);
                 } else {
                     wait(p, frame);
                     if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -696,7 +722,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    p.made.get()?.as_deref()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -874,7 +900,7 @@ fn blocked_ms() -> f64 {
 /// here, the title's next need is a compiler of its own beside the
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
-fn wait_for(p: &Arc<Pending>, frame: u64) {
+fn wait_for(p: &Arc<Pending>, frame: u64, warm_claim: bool) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -896,7 +922,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let here = claim(p);
+    let here = warm_claim || claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
@@ -923,7 +949,18 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
-    BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    let waited_us = waited.as_micros() as u64;
+    BLOCKED_US.fetch_add(waited_us, Ordering::Relaxed);
+    let playing = PHASES_DONE.load(Ordering::Relaxed) && !holding_input();
+    if playing {
+        if warm_claim {
+            LIVE_WARM_MAX_US.fetch_max(waited_us, Ordering::Relaxed);
+            LIVE_WARM_COUNT.fetch_add(1, Ordering::Relaxed);
+        } else if !here {
+            LIVE_WORKER_MAX_US.fetch_max(waited_us, Ordering::Relaxed);
+            LIVE_WORKER_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -934,6 +971,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             tracing::info!(
                 ms = waited.as_millis() as u64,
                 made_by_this_thread = here,
+                warm_claim,
                 compute = p.computes(),
                 lasting = p.lasting(),
                 shaders = ?p.shaders,
@@ -1044,6 +1082,112 @@ fn tell_episode() {
     );
 }
 
+static LIVE_WARM_COUNT: AtomicU64 = AtomicU64::new(0);
+static LIVE_WARM_MAX_US: AtomicU64 = AtomicU64::new(0);
+static LIVE_WORKER_COUNT: AtomicU64 = AtomicU64::new(0);
+static LIVE_WORKER_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+/// One bounded window on the watchdog. Keep process and temporary-buffer
+/// counters from the lowest *system* commit margin, not the end of the
+/// window. These are approximate snapshots: no list, allocator or queue lock.
+#[derive(Default)]
+struct MemoryWindow {
+    samples: u32,
+    min_available: Option<u64>,
+    low: Option<PressureSample>,
+}
+
+struct PressureSample {
+    frame: u64,
+    commit: SystemCommit,
+    private: u64,
+    graphics: u64,
+    compute: u64,
+    released: u64,
+    scratch: u64,
+    spare: u64,
+    reuses: u64,
+    other_upload: u64,
+    in_flight: u64,
+}
+
+impl MemoryWindow {
+    fn record(&mut self, commit: SystemCommit, frame: u64) {
+        self.samples += 1;
+        self.min_available = Some(self.min_available.unwrap_or(u64::MAX).min(commit.physical_available));
+        if self.low.as_ref().is_some_and(|s| s.commit.headroom() <= commit.headroom()) {
+            return;
+        }
+        let (started, finished) = crate::host::submissions();
+        let alive = &crate::host::ALIVE;
+        self.low = Some(PressureSample {
+            frame,
+            commit,
+            private: crate::host::private_bytes(),
+            graphics: KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            compute: KEPT_COMPUTE.load(Ordering::Relaxed),
+            released: RELEASED.load(Ordering::Relaxed),
+            scratch: alive[2].load(Ordering::Relaxed),
+            spare: alive[4].load(Ordering::Relaxed),
+            reuses: alive[5].load(Ordering::Relaxed),
+            other_upload: alive[7].load(Ordering::Relaxed),
+            in_flight: started.saturating_sub(finished),
+        });
+    }
+
+    fn report(self) {
+        let Some(s) = self.low else {
+            tracing::info!(samples = 0, "pipelines: memory pressure");
+            return;
+        };
+        tracing::info!(
+            samples = self.samples,
+            frame = s.frame,
+            commit_used_mib = s.commit.used >> 20,
+            commit_limit_mib = s.commit.limit >> 20,
+            commit_headroom_min_mib = s.commit.headroom() >> 20,
+            physical_available_mib = s.commit.physical_available >> 20,
+            physical_available_min_mib = self.min_available.map(|n| n >> 20),
+            private_commit_mib = (s.private != 0).then_some(s.private >> 20),
+            resident_graphics = s.graphics,
+            resident_compute = s.compute,
+            released_unasked = s.released,
+            retention_paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+            scratch_total_mib = s.scratch >> 20,
+            scratch_spare_mib = s.spare >> 20,
+            scratch_reuses = s.reuses,
+            other_upload_mib = s.other_upload >> 20,
+            submissions_in_flight = s.in_flight,
+            "pipelines: memory pressure"
+        );
+    }
+}
+
+/// Calls completed during play and their session peaks. Emitted by the
+/// watchdog reporter only when one of the counters changes.
+fn report_live_pipeline_waits(previous: &mut (u64, u64)) {
+    let warm = LIVE_WARM_COUNT.load(Ordering::Relaxed);
+    let worker = LIVE_WORKER_COUNT.load(Ordering::Relaxed);
+    if *previous == (warm, worker) {
+        return;
+    }
+    *previous = (warm, worker);
+    // Only the watchdog samples system commit, never a draw waiting on a
+    // worker. The guard stays latched even if Windows later grows the limit.
+    let commit = SystemCommit::sample();
+    tracing::info!(
+        commit_headroom_mib = commit.map(|c| c.headroom() >> 20),
+        retention_paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+        resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+        resident_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+        warm_claims = warm,
+        warm_claim_max_us = LIVE_WARM_MAX_US.load(Ordering::Relaxed),
+        worker_waits = worker,
+        worker_wait_max_us = LIVE_WORKER_MAX_US.load(Ordering::Relaxed),
+        "pipelines: live waits"
+    );
+}
+
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
 /// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
@@ -1062,6 +1206,10 @@ fn feeder() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
+            let mut last_pacing = Instant::now();
+            let mut previous_pacing = (0, 0);
+            let mut memory = MemoryWindow::default();
+            let report_memory = crate::cardzones::stage_times();
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
@@ -1088,6 +1236,23 @@ fn feeder() {
                 }
                 end_episode();
                 tell_episode();
+                // Observe pressure even in stretches without a new PSO. Keep
+                // the one-way safety latch independent of profiling settings.
+                if (report_memory || !DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
+                    && let Some(commit) = SystemCommit::sample()
+                {
+                    observe_drawn_commit(&commit);
+                    if report_memory {
+                        memory.record(commit, crate::frame::current());
+                    }
+                }
+                if last_pacing.elapsed() >= Duration::from_secs(5) {
+                    if report_memory {
+                        std::mem::take(&mut memory).report();
+                    }
+                    report_live_pipeline_waits(&mut previous_pacing);
+                    last_pacing = Instant::now();
+                }
             }
         });
         if let Err(e) = spawned {
@@ -1147,13 +1312,36 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    queue.claim(p, false).is_some()
+}
+
+/// Gives the first live draw a warmed graphics pipeline without first
+/// waking a worker that could win the claim. A worker already making it
+/// keeps ownership. This uses the existing title-thread creation path and
+/// does not make another copy of a pipeline or extend its residency.
+fn claim_released_warm(p: &Pending) -> bool {
+    if !p.warmed.load(Ordering::Relaxed)
+        || p.base.is_some()
+        || p.lasting()
+        || !PHASES_DONE.load(Ordering::Relaxed)
+        || AT_PHASES.load(Ordering::Relaxed)
+        || holding_input()
+        || crate::host::on_wine()
+        || !amd_host()
+        || !waits_for_all()
+    {
         return false;
     }
-    p.queue_state.store(MAKING, Ordering::Relaxed);
-    true
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    match queue.claim(p, true) {
+        Some(true) => {
+            count_queued();
+            true
+        }
+        Some(false) => true,
+        None => false,
+    }
 }
 
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
@@ -1297,8 +1485,10 @@ fn quad_key(key: &str) -> String {
 
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
-/// the same.
-static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+/// the same. The index and recipe share a single immutable key. Cloning
+/// it under the index lock no longer allocates a second string.
+type PipelineIndex = HashMap<Arc<str>, Arc<Pending>>;
+static SHARED: Mutex<Option<PipelineIndex>> = Mutex::new(None);
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
@@ -1727,6 +1917,9 @@ fn progress() {
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                        resident_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+                        recipe_bytes = size_of::<Pending>(),
+                        resident_payload_bytes = size_of::<HostPipeline>(),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
@@ -1919,6 +2112,22 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    /// Claims a queued job, or a released warmed job for a live draw.
+    /// Reports whether the claim adds a new job to the waiting counter.
+    fn claim(&self, p: &Pending, allow_released: bool) -> Option<bool> {
+        let state = p.queue_state.load(Ordering::Relaxed);
+        let new = match state {
+            QUEUED | REQUESTED => false,
+            NOT_QUEUED if allow_released && p.warmed.load(Ordering::Relaxed) => true,
+            _ => return None,
+        };
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        // The worker that released a warm job may still be clearing its
+        // old maker slot. This claim belongs to the title thread.
+        p.maker.store(0, Ordering::Release);
+        Some(new)
+    }
+
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
@@ -1960,12 +2169,17 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
-            let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
-            PEAK.fetch_max(waiting, Ordering::Relaxed);
-            HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
+            count_queued();
         }
         AVAILABLE.notify_one();
     }
+}
+
+/// Counts a new job while the queue lock is held, before a maker can finish it.
+fn count_queued() {
+    let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
+    PEAK.fetch_max(waiting, Ordering::Relaxed);
+    HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
 }
 
 fn next(worker: usize) -> Arc<Pending> {
@@ -2966,14 +3180,14 @@ fn lost(slot: usize) {
     };
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
     tracing::error!(
-        key = p.key,
+        key = p.key(),
         shaders = ?p.shaders,
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (larp #208; LARP_COMPILER_GUARD=0: not caught)"
     );
     // Left out for the rest of this run either way.
-    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
+    let known = bad_keys(|keys| !keys.insert(p.key().to_owned()));
     if !known
         && let Some(dir) = super::blobs::dir()
     {
@@ -3115,8 +3329,49 @@ mod tests {
     }
 
     #[test]
+    fn disk_only_recipes_share_one_key_and_allocate_no_resident_payload() {
+        let make = || Pending::new(vec![pending("pixel", "disk-only-recipe").shaders[0].clone()], None);
+        let first = shared(make());
+        let again = shared(make());
+        assert!(Arc::ptr_eq(&first, &again));
+        let index = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let (key, _) = index.as_ref().unwrap().get_key_value(first.key()).unwrap();
+        assert!(Arc::ptr_eq(key, &first.key));
+        drop(index);
+        assert!(size_of::<PipelineSlot>() < size_of::<HostPipeline>());
+        assert!(std::mem::size_of_val(&first.shaders) < size_of::<Vec<Arc<Shader>>>());
+        let quad = Pending::quad_of(&first);
+        assert!(Arc::ptr_eq(&first.shaders[0], &quad.shaders[0]));
+        assert!(first.made.get().is_none());
+        assert!(first.release_if_unasked(false));
+        assert!(first.made.get().is_none());
+        // A refused host pipeline remains distinguishable from a released
+        // recipe, with no second attempt scheduled by ready().
+        assert!(first.made.set(None).is_ok());
+        assert!(matches!(again.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn memory_window_preserves_short_commit_dip_and_separate_physical_minimum() {
+        let mut window = MemoryWindow::default();
+        for (frame, used, available) in [(7, 56, 8), (8, 63, 5), (9, 58, 3)] {
+            let commit = SystemCommit { used: used << 30, limit: 64 << 30, physical_available: available << 30 };
+            window.record(commit, frame);
+        }
+        let finished = std::mem::take(&mut window);
+        let low = finished.low.unwrap();
+        assert_eq!(finished.samples, 3);
+        assert_eq!(low.frame, 8);
+        assert_eq!(low.commit.headroom(), 1 << 30);
+        assert_eq!(low.commit.physical_available, 5 << 30);
+        assert_eq!(finished.min_available, Some(3 << 30));
+        assert_eq!(window.samples, 0);
+        assert!(window.low.is_none() && window.min_available.is_none());
+    }
+
+    #[test]
     fn commit_headroom_saturates_at_zero() {
-        let commit = SystemCommit { used: 60 << 30, limit: 64 << 30 };
+        let commit = SystemCommit { used: 60 << 30, limit: 64 << 30, physical_available: 8 << 30 };
         assert_eq!(commit.headroom(), 4 << 30);
         let over_limit = SystemCommit { used: 65 << 30, ..commit };
         assert_eq!(over_limit.headroom(), 0);
@@ -3272,6 +3527,33 @@ mod tests {
         queue.push(&b, QUEUED);
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue), ["b"]);
+    }
+
+    #[test]
+    fn live_claim_accepts_a_released_warm_pipeline_but_keeps_worker_ownership() {
+        let mut queue = Queue::new();
+        let warm = pending("vertex", "warm");
+        let cold = pending("vertex", "cold");
+        warm.warmed.store(true, Ordering::Relaxed);
+        assert_eq!(queue.claim(&cold, true), None);
+        assert_eq!(queue.claim(&warm, false), None);
+        assert_eq!(queue.claim(&warm, true), Some(true));
+        assert_eq!(queue.claim(&warm, true), None);
+        assert_eq!(queue.push(&warm, REQUESTED), None);
+        assert!(queue.pop(0).is_none());
+
+        let queued = pending("vertex", "queued");
+        queued.warmed.store(true, Ordering::Relaxed);
+        assert_eq!(queue.push(&queued, REQUESTED), Some(true));
+        assert_eq!(queue.claim(&queued, true), Some(false));
+        assert!(queue.pop(0).is_none());
+
+        let making = pending("vertex", "making");
+        making.warmed.store(true, Ordering::Relaxed);
+        assert_eq!(queue.push(&making, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(2).unwrap(), &making));
+        assert_eq!(queue.claim(&making, true), None);
+        assert_eq!(making.maker.load(Ordering::Relaxed), worker_id(2));
     }
 
     #[test]

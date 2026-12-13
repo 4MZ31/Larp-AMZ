@@ -396,6 +396,14 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
         if duplicated {
             command.env(RELAUNCHED_FROM, (me as usize).to_string());
         }
+        if let Some(report) = std::env::var_os("LARP_GPU_REPORT_PATH") {
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let filename = format!("gpu-timings-restart-{}-{at}.log", std::process::id());
+            command.env("LARP_GPU_REPORT_PATH", std::path::Path::new(&report).with_file_name(filename));
+        }
         command.spawn()
     });
     match spawned {
@@ -427,6 +435,7 @@ pub fn wait_for_previous() {
 
 fn end() {
     larp_gpu::log_xess_session_end();
+    larp_gpu::finish_gpu_reports();
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.

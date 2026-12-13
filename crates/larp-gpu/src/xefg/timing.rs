@@ -148,7 +148,8 @@ pub(super) fn begin(
     } else {
         SLOT.get()?
     };
-    let mut probe = slot.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+    // Never queue a presentation behind an optional clock readback.
+    let mut probe = slot.as_ref()?.try_lock().ok()?;
     if !probe.collect() || !eligible {
         return None;
     }
@@ -159,6 +160,8 @@ pub(super) fn begin(
 
 pub(super) fn collect() {
     if let Some(Some(slot)) = SLOT.get() {
-        slot.lock().unwrap_or_else(|e| e.into_inner()).collect();
+        if let Ok(mut probe) = slot.try_lock() {
+            probe.collect();
+        }
     }
 }

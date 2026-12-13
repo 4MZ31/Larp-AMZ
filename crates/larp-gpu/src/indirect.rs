@@ -465,7 +465,12 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     let (c, budget) = (clamp()?, list.budget()?);
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    let recorded = clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS);
+    if recorded {
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        REPORTED.call_once(|| tracing::info!(mode = "generic", "indirect split clamp: recorded"));
+    }
+    recorded.then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.

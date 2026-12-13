@@ -86,6 +86,7 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+pub use cardzones::{finish_gpu_reports, start_gpu_reports};
 mod fillclose;
 mod formatviews;
 mod halves;

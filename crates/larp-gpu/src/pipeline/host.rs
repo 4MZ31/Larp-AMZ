@@ -588,7 +588,7 @@ pub(crate) struct HostPipeline {
     /// Whether this PSO uses the shader pair selected by the lighting probe.
     pub(crate) lighting_probe: bool,
     /// Stable shader signature for the lighting breakdown, built on first use.
-    pub(crate) lighting_name: std::sync::OnceLock<String>,
+    pub(crate) lighting_name: std::sync::OnceLock<std::sync::Arc<str>>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -889,6 +889,15 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            if crate::cardzones::lighting_times() && bound[0].shader.hash == "39f0e9aeb156a61c" {
+                static REPORTED: std::sync::Once = std::sync::Once::new();
+                REPORTED.call_once(|| {
+                    tracing::info!(
+                        dxil_blake3 = %blake3::hash(dxil(0)),
+                        "ScreenProbes ActivateRays: host pipeline ready"
+                    );
+                });
+            }
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,

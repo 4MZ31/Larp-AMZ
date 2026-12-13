@@ -1,11 +1,16 @@
-Larp-AMZ v0.0.4 for Windows x64
+Larp-AMZ v0.05 for Windows x64 | Radeon v14 preview
 
-Extract the complete ZIP into a new writable folder and run configure.cmd. Enter your own game folder containing game_scarlett_master.exe. Run series-x.cmd for Series X or series-s.cmd for Series S. Both launchers use the same executable. Press F10 in game to change graphics settings.
+Unpack the complete archive to a new writable directory. Run configure.cmd and enter the directory containing your own game_scarlett_master.exe. Run series-x.cmd for Series X or series-s.cmd for Series S. Both launchers use the same executable. Shader and pipeline preparation can take time on the first launch.
 
-The included RX 7800 XT preset uses FSR 4.1.2 Quality at 2560 x 1440, a 60 FPS game target and XeSS Frame Generation at 2x. To compare the three-minute prologue runs, use Series X and the same save and route. The preset requests Windows display 3. Set display_monitor to default in options.ini for automatic placement.
+The preset requests FSR 4.1.2 Quality at 2560 x 1440, a 60 FPS game target, XeSS Frame Generation at 2x and motion blur off. Set display_monitor = default in options.ini for automatic placement instead of display 1. Press F10 to adjust graphics settings and F9 for performance data.
 
-After a normal exit, open logs/play.log. Search for "lighting rectangle: unit-W GS active" and the pair_ms_per_present field in "GPU lighting timings". Align the 180-second interval on the first XeSS-FG session entry with reason="first_2x".
+To report a stutter, note the time and exit normally. Keep logs/gpu-timings.log and logs/play.log before restarting. Include logs/play.log.err if present. Include the Series profile, GPU and driver version. Review excerpts for personal information before sharing. Frame lows are computed from rendered frames. In-game performance and stability still need testing.
 
-Optional d4r model M: run preparer-d4r.cmd, allow the installer to prepare the model on your PC, then select DLSS in F10. Optional RedDuke: obtain the upstream RedDuke 1.4.1 package, copy OptiScaler/dlss5nr to bin/dlss5nr, replace its dlss5nr_runtime.dll with options/redduke/dlss5nr_runtime.dll, then enable neural rendering in F10.
+Optional d4r model M support requires a separate download. Run preparer-d4r.cmd to prepare the model on your PC, then select DLSS in F10. For optional RedDuke support, obtain the upstream RedDuke 1.4.1 package, copy OptiScaler/dlss5nr to bin/dlss5nr, replace its dlss5nr_runtime.dll with options/redduke/dlss5nr_runtime.dll and enable neural rendering in F10. These optional paths are experimental.
 
-Release notes and source: https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.0.4
+Release notes and downloads
+https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.05
+
+Source and frame pacing guide
+https://github.com/4MZ31/Larp-AMZ/tree/v0.05
+https://github.com/4MZ31/Larp-AMZ/blob/v0.05/packaging/windows-radeon/frame-pacing.md

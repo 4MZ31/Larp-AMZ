@@ -119,6 +119,30 @@ V9 specializes LARP's generated rectangle geometry stage for the verified host b
 
 Use Series X, the same save and route, FSR Quality and XeSS 2x. Align the 180 seconds on the first confirmed 2x presentation. In the log, verify `lighting rectangle: unit-W GS active`. `GPU lighting pair context` and `GPU lighting pair bindings` show sampled draw geometry, targets and declared resource ranges. A base descriptor does not identify every dynamically selected texture. In `GPU lighting timings`, `pair_ticks`, `pair_spans` and `pair_ms_per_present` cover attributable intervals including signatures below the display cutoff. These fields overlap the lighting total. Compare complete graphics windows, weighted by title presentations, alongside rendered FPS, marker capacity, span counts and image quality.
 
+### Radeon v10 indirect dispatch preparation
+
+On native Windows AMD, V10 uses a one-thread compute shader to prepare the single indirect dispatch record that LARP splits into two. It retains the group-count limits, saturating per-list budget, scratch layout, counters and barrier before execution. If its pipeline cannot be created, the generic clamp is used.
+
+For an A/B comparison with the same executable, run Series X normally, then repeat the same prologue with `series-x.cmd -GenericSplitClamp` (or use `series-s.cmd` for both passes). Keep FSR Quality and XeSS 2x. Align the 180 seconds on `first_2x`. Check `indirect split clamp: recorded` for `mode="single record"` or `mode="generic"`. The control run writes under `logs/generic-split-clamp`.
+
+Compare rendered FPS and total GPU render time using `GPU stage timings` in complete graphics windows. The clamp executes before the next shader's timing marker, so the FinalGather shader row does not isolate its cost.
+
+### Radeon v11 ScreenProbes ActivateRays
+
+V11 uses the generic indirect dispatch clamp. On a Series X prologue run with the generic clamp in v10, `ScreenProbes ActivateRays` (`39f0e9aeb156a61c`) took about 0.501 ms GPU time per title presentation on the RX 7800 XT, with FSR Quality and XeSS 2x. Treat that figure as a prologue reference. For a full mission comparison, run the same mission from the same save with the same Series profile and presets. In a v10 control run, pass `-GenericSplitClamp` to the launcher.
+
+V11 folds redundant unsigned offset caps only in this shader when compile-time bounds prove that the offset cannot exceed the cap. The translator fingerprint changed, so the first v11 launch regenerates translated shaders and can take longer. For comparable mission timings, start measurement after shader preparation has settled on each build.
+
+For the v11 run, record the mission start and end. The line `ScreenProbes ActivateRays: host pipeline ready` records the effective DXIL fingerprint. With the verified RX 7800 XT configuration, the reference BLAKE3 is `dd4a041bb3325a8e889f34e78a949a089410ef98b1cc507c76c4dd38cc790602`. Use `activate_rays_ticks`, `activate_rays_spans` and `activate_rays_ms_per_present` in each `GPU lighting timings` record. The time is part of the lighting total and relies on the existing recorder's coverage. Compare complete graphics windows, weighted by `title_presents`. Also compare rendered FPS and total GPU render time for the same mission interval.
+
+### Radeon v12 frame pacing and pipeline waits
+
+The launchers write GPU timing reports to `logs/gpu-timings.log`. LARP hands the counters to a worker using a bounded queue. The worker sorts and writes the rows to its own file, away from presentation and the ordinary log writer. A restart initiated from the game writes to a separate `gpu-timings-restart-*.log` file in the same folder. The usual pipeline, frame and XeSS messages remain in `logs/play.log` after a normal exit, or `logs/play.log.err` during play.
+
+For a long mission, note the start and end and use the same save, route, console profile, FSR Quality and XeSS 2x. In the GPU log, `Frame pacing: rolling minute` reports rendered FPS, 1% and 0.1% lows, and the longest interval between title presentations. Use the records with `complete_minute=true` for full coverage. The `GPU report window` line carries a UTC capture timestamp in Unix microseconds, the time the snapshot took on the presentation thread and the counters for delayed windows. A delayed window can be merged into the next snapshot. The `GPU report completed` line gives the time the worker spent producing it. The statistics measure title presentations and do not include generated frames.
+
+On native Windows AMD, some previously warmed, non-lasting graphics pipelines can be claimed by the requesting thread during play. This removes a worker scheduling handoff for eligible pipelines. Pipeline creation can still take time, and the existing memory guard remains in effect. In `pipelines: live waits`, compare `warm_claims`, `warm_claim_max_us`, `worker_waits` and `worker_wait_max_us`. The two maximums report the longest observed wait in each path. The shader translation and PSO blob keys are unchanged. The warm startup manifest is regenerated for the new executable.
+
 When a run of missing captures follows a confirmed 2x, look for `XeSS-FG: missing capture interval`. Its counters cover the span from one presentation boundary to the next. Zero `ffx_dispatch_calls` across the run means LARP saw no call to the intercepted FidelityFX dispatch entry point in that span. Compare calls with evaluations, captures recorded and captures published to locate losses. Video write-backs and game ticks provide context. A single-frame Intel warning includes the reset source and whether the presenter just re-enabled interpolation.
 
 ### Step 4 — Choose `series-s.cmd` or `series-x.cmd` by VRAM

@@ -109,8 +109,9 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+mod frame_pacing;
 mod stages;
-pub use stages::{lighting_times, pass_times};
+pub use stages::{finish_gpu_reports, lighting_times, pass_times, start_gpu_reports};
 pub(crate) use stages::{stage_times, xess_present_sample};
 
 /// The mark at the start of a list ([`own`]): what the title records before
@@ -207,10 +208,44 @@ struct Stamps {
     count: u32,
 }
 
+// Lighting marks outlive their PSO. Share the immutable label without
+// retaining a pipeline or allocating a fresh String on each PSO switch.
+enum MarkName {
+    Text(Cow<'static, str>),
+    Lighting(std::sync::Arc<str>),
+    // The existing cap timestamp starts a mixed interval. Keep the discarded first
+    // label as a hint without changing attribution or touching subsequent binds.
+    LightingTail(std::sync::Arc<str>),
+}
+
+impl From<Cow<'static, str>> for MarkName {
+    fn from(name: Cow<'static, str>) -> Self {
+        Self::Text(name)
+    }
+}
+
+impl MarkName {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Text(name) => name,
+            Self::Lighting(name) => name,
+            Self::LightingTail(_) => LIGHTING_OVERFLOW,
+        }
+    }
+
+    fn to_cow(&self) -> Cow<'static, str> {
+        match self {
+            Self::Text(name) => name.clone(),
+            Self::Lighting(name) => Cow::Owned(name.to_string()),
+            Self::LightingTail(_) => Cow::Borrowed(LIGHTING_OVERFLOW),
+        }
+    }
+}
+
 /// A place in a list where its work became another kind.
 struct Mark {
     scope: Option<&'static str>,
-    name: Cow<'static, str>,
+    name: MarkName,
 }
 
 #[derive(Default)]
@@ -229,6 +264,7 @@ struct Marks {
     probed: bool,
     /// Omit incomplete stage intervals when timestamp capacity was exceeded.
     truncated: bool,
+    merged_lighting: u64,
     stage_landed: Option<(usize, u64, u64)>,
 }
 
@@ -266,6 +302,7 @@ impl OnList {
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
         m.truncated = false;
+        m.merged_lighting = 0;
         m.stage_landed = None;
     }
 }
@@ -345,7 +382,7 @@ fn lighting_mark(list: &HostList, scope: &'static str, pipeline: &crate::pipelin
         detail_mark(list, what, Some(scope), || {
             zones.lighting_pipeline.store(pso, Ordering::Relaxed);
             if count > LIGHTING_DETAIL_LIMIT {
-                Cow::Borrowed(LIGHTING_OVERFLOW)
+                MarkName::Text(Cow::Borrowed(LIGHTING_OVERFLOW))
             } else {
                 lighting_name(pipeline)
             }
@@ -354,15 +391,42 @@ fn lighting_mark(list: &HostList, scope: &'static str, pipeline: &crate::pipelin
         && zones.detail_marks.load(Ordering::Relaxed) <= PASS_DETAIL_LIMIT
         && zones.lighting_pipeline.load(Ordering::Relaxed) != pso
     {
-        zones.lighting_marks.store(count + 1, Ordering::Relaxed);
         zones.lighting_pipeline.store(pso, Ordering::Relaxed);
-        let name = if count == LIGHTING_DETAIL_LIMIT {
-            Cow::Borrowed(LIGHTING_OVERFLOW)
-        } else {
-            lighting_name(pipeline)
-        };
-        marked(&list.list, zones, key, Some(scope), name);
+        let mut name = lighting_name(pipeline);
+        let mut m = zones.marks();
+        // Different PSOs can bind exactly the same title shaders. An
+        // intermediate timestamp would split one row into adjacent pieces.
+        if same_lighting(m.marks.last(), &name) {
+            m.merged_lighting += 1;
+            return;
+        }
+        zones.lighting_marks.store(count + 1, Ordering::Relaxed);
+        if count == LIGHTING_DETAIL_LIMIT {
+            name = match name {
+                MarkName::Lighting(first) => MarkName::LightingTail(first),
+                _ => MarkName::Text(Cow::Borrowed(LIGHTING_OVERFLOW)),
+            };
+        }
+        record_mark(&list.list, zones, &mut m, Some(scope), name);
     }
+}
+
+fn same_lighting(previous: Option<&Mark>, next: &MarkName) -> bool {
+    matches!((previous, next),
+        (Some(Mark { scope: Some(LIGHTING_PHASE), name: MarkName::Lighting(a) }), MarkName::Lighting(b))
+            if a == b)
+}
+
+#[test]
+fn lighting_merges_only_adjacent_identical_signatures() {
+    let name = || MarkName::Lighting("lighting draw a".into());
+    let mut previous = Mark { scope: Some(LIGHTING_PHASE), name: name() };
+    assert!(same_lighting(Some(&previous), &name()));
+    assert!(!same_lighting(Some(&previous), &MarkName::Lighting("lighting dispatch a".into())));
+    assert!(!same_lighting(Some(&previous), &MarkName::Text(Cow::Borrowed(LIGHTING_OVERFLOW))));
+    previous.scope = None;
+    assert!(!same_lighting(Some(&previous), &name()));
+    assert!(!same_lighting(None, &name()));
 }
 
 fn detail_key(what: u64, scope: Option<&'static str>) -> u64 {
@@ -370,7 +434,7 @@ fn detail_key(what: u64, scope: Option<&'static str>) -> u64 {
 }
 
 #[inline(always)]
-fn detail_mark(list: &HostList, what: u64, scope: Option<&'static str>, name: impl FnOnce() -> Cow<'static, str>) {
+fn detail_mark<N: Into<MarkName>>(list: &HostList, what: u64, scope: Option<&'static str>, name: impl FnOnce() -> N) {
     let count = list.zones.detail_marks.load(Ordering::Relaxed);
     if count > PASS_DETAIL_LIMIT {
         return;
@@ -423,10 +487,19 @@ fn marked(
     zones: &OnList,
     key: u64,
     scope: Option<&'static str>,
-    name: Cow<'static, str>,
+    name: impl Into<MarkName>,
 ) {
     zones.key.store(key, Ordering::Relaxed);
-    let mut m = zones.marks();
+    record_mark(list, zones, &mut zones.marks(), scope, name.into());
+}
+
+fn record_mark(
+    list: &ID3D12GraphicsCommandList,
+    zones: &OnList,
+    m: &mut Marks,
+    scope: Option<&'static str>,
+    name: MarkName,
+) {
     if m.marks.is_empty() {
         m.on = stage_times() || times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
@@ -892,7 +965,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             start: t[0],
             end,
             sent,
-            last: m.marks[m.marks.len() - 1].name.clone(),
+            last: m.marks[m.marks.len() - 1].name.to_cow(),
         });
     }
     if !larp_tracy::ON || !larp_tracy::connected() {
@@ -910,7 +983,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             row.begin(scope, t[i] as i64);
         }
         for k in i..end {
-            row.begin(&m.marks[k].name, t[k] as i64);
+            row.begin(m.marks[k].name.as_str(), t[k] as i64);
             row.end(t[k + 1] as i64);
         }
         if scope.is_some() {
@@ -938,9 +1011,9 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
-        let s = match sums.get_mut(mark.name.as_ref()) {
+        let s = match sums.get_mut(mark.name.as_str()) {
             Some(s) => s,
-            None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
+            None => sums.entry(mark.name.as_str().to_owned()).or_default(),
         };
         s.stretches += 1;
         s.ticks += ticks;
@@ -1076,13 +1149,13 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// was the queue's and not begun followed); then the draws
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
-pub(crate) fn report() {
+pub(crate) fn report(frame_intervals_us: Vec<u32>) {
     if !times() && !stage_times() {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed);
     if stage_times() {
-        stages::report(frames);
+        stages::report(frames, frame_intervals_us);
     }
     if !times() {
         return;
@@ -1199,9 +1272,9 @@ const DRAWS: &str = "draws: ";
 
 /// Group by the title shaders that produced the active host PSO. A PSO
 /// address is only used to suppress consecutive binds, never as a row label.
-fn lighting_name(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
+fn lighting_name(p: &crate::pipeline::host::HostPipeline) -> MarkName {
     if p.stages.is_empty() || p.stages.iter().any(|s| s.shader.hash.is_empty()) {
-        return Cow::Borrowed("lighting unlabelled");
+        return MarkName::Text(Cow::Borrowed("lighting unlabelled"));
     }
     let label = p.lighting_name.get_or_init(|| {
         use std::fmt::Write;
@@ -1212,9 +1285,9 @@ fn lighting_name(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
             }
             write!(label, "{} {}", stage.shader.stage, stage.shader.hash).expect("writing to a String");
         }
-        label
+        label.into()
     });
-    Cow::Owned(label.clone())
+    MarkName::Lighting(label.clone())
 }
 
 /// What a pipeline's work goes under: its programs, each by [`program`]

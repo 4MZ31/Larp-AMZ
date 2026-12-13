@@ -123,7 +123,11 @@ impl Clock {
         }).expect("XeLL's next frame ID is always defined");
         // Never hold the marker lock across sleep: the present thread may
         // need to finish an earlier frame for this sleep to complete.
+        let start = crate::cardzones::stage_times().then(std::time::Instant::now);
         let code = unsafe { (self.sleep)(self.raw(), id) };
+        if let Some(start) = start {
+            crate::host::waits::xell_sleep(start.elapsed());
+        }
         self.report(code, token, id, None, 0);
         let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         if code != 0 || self.mode_generation.load(Ordering::Acquire) != generation

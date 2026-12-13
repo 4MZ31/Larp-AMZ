@@ -2053,6 +2053,55 @@ struct Job {
     sources: Vec<Source>,
 }
 
+// Title build/update calls, descriptions and calls requiring a sorted index. Count the
+// input to scratch sizing (including rejected descriptions), not GPU submissions.
+static BATCH_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn take_batch_stats() -> [u64; 3] {
+    std::array::from_fn(|i| BATCH_STATS[i].swap(0, Ordering::Relaxed))
+}
+
+// Never reorder builds. The title normally lays scratch out in description order, so
+// finding the next strictly greater start is a single lookup. Only index irregular
+// batches, keeping every start even when the corresponding build is later refused.
+struct ScratchBatch {
+    starts: Vec<u64>,
+    sorted: Option<Vec<u64>>,
+}
+
+impl ScratchBatch {
+    fn new(starts: Vec<u64>) -> Self {
+        let sorted = (!starts.windows(2).all(|p| p[0] < p[1])).then(|| {
+            let mut index = starts.clone();
+            index.sort_unstable();
+            index
+        });
+        Self { starts, sorted }
+    }
+
+    fn next_start(&self, i: usize) -> Option<u64> {
+        match &self.sorted {
+            None => self.starts.get(i + 1).copied(),
+            Some(index) => index.get(index.partition_point(|&s| s <= self.starts[i])).copied(),
+        }
+    }
+}
+
+#[test]
+fn scratch_ranges_match_scan_in_original_order() {
+    for starts in [
+        &[][..], &[512], &[256, 512, 768], &[768, 512, 256], &[256, 256, 512],
+        &[512, 0, u64::MAX, 256, 512, 0], &[0, 0],
+    ] {
+        let batch = ScratchBatch::new(starts.to_vec());
+        assert_eq!(batch.starts.as_slice(), starts);
+        assert_eq!(batch.sorted.is_some(), starts.windows(2).any(|p| p[0] >= p[1]));
+        for (i, &at) in starts.iter().enumerate() {
+            assert_eq!(batch.next_start(i), starts.iter().copied().filter(|&s| s > at).min());
+        }
+    }
+}
+
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
 /// the title's asks for compacted sizes (the descriptions' post-build information) are
 /// answered from the host structures.
@@ -2067,7 +2116,14 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let scratches = ScratchBatch::new((0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect());
+    if crate::cardzones::stage_times() {
+        BATCH_STATS[0].fetch_add(1, Ordering::Relaxed);
+        BATCH_STATS[1].fetch_add(count, Ordering::Relaxed);
+        if scratches.sorted.is_some() {
+            BATCH_STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
@@ -2090,7 +2146,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches.starts[i as usize], scratches.next_start(i as usize)) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
@@ -2103,15 +2159,15 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// The scratch the title gave the build of the structure at `dest`: its address `at` in the
 /// title's scratch buffer (`rt_BuildBvhBatch_dup` hands each build of a batch the next range
 /// of it, on 256 bytes, of the size its prebuild returned, the host's), as the host address
-/// of the buffer's copy, and the bytes to the next build's range in the same call (`all`, the
-/// call's scratch addresses) or to the buffer's end. The title's buffer is memory the card
+/// of the buffer's copy, and the bytes to the next build's range in the same call (`next`)
+/// or to the buffer's end. The title's buffer is memory the card
 /// owns (`gbuf_new_rw_transient`: the alias pool or the write-combined heap), whose copy is a
 /// buffer in the card's memory with unordered access that nothing copies in or out
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(dest: u64, at: u64, next: Option<u64>) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2131,7 +2187,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
         return refuse(C_SCRATCH_NOT_OWNED);
     };
     let left = copy.left(at);
-    let range = all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left));
+    let range = next.map_or(left, |next| (next - at).min(left));
     let gpu = copy.gpu(at);
     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
@@ -3159,10 +3215,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
     }
     // The builds.
-    let mut descs = Vec::new();
+    let mut descs = Vec::with_capacity(jobs.len());
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
-    let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
+    let mut scratch_at: Vec<Result<u64, u64>> = Vec::with_capacity(jobs.len());
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();

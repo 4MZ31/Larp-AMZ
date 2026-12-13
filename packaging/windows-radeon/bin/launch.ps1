@@ -6,7 +6,7 @@
 # stream budget and startup display from options.ini, both in the package's folder, at each launch.
 # The shader cache, the
 # game's saves and settings, and the log stay there too: cache\, data\, logs\play.log (written anew at
-# each launch).
+# each launch). Detailed GPU timings use logs\gpu-timings.log.
 param([switch]$Intro, [switch]$SeriesS, [switch]$Dred)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
@@ -74,6 +74,7 @@ if ($Dred) {
 }
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
 $log = Join-Path $logs 'play.log'
+$env:LARP_GPU_REPORT_PATH = Join-Path $logs 'gpu-timings.log'
 Set-Location $here
 $args_ = @('run', "`"$title`"", '--execute')
 if ($SeriesS) { $args_ += @('--console', 'series-s') } else { $args_ += @('--console', 'series-x') }

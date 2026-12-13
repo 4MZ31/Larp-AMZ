@@ -1,6 +1,6 @@
 //! Exclusive shader-signature intervals inside the title's lighting phase.
 use super::Ticks;
-use crate::cardzones::{LIGHTING_DISPATCH, LIGHTING_DRAW, LIGHTING_OVERFLOW};
+use crate::cardzones::{LIGHTING_DISPATCH, LIGHTING_DRAW, LIGHTING_OVERFLOW, MarkName};
 use crate::draw::lighting_probe::{PIXEL, VERTEX};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -9,6 +9,7 @@ use std::collections::HashMap;
 const TRACKED_SIGNATURES: usize = 4096;
 const REPORTED_SIGNATURES: usize = 128;
 const V7_SIGNATURE_LIMIT: usize = 128;
+const ACTIVATE_RAYS: &str = "lighting dispatch compute 39f0e9aeb156a61c";
 
 struct SignatureCost {
     ticks: Ticks,
@@ -20,6 +21,8 @@ pub(super) struct Breakdown {
     signatures: HashMap<Cow<'static, str>, SignatureCost>,
     unclassified: Ticks,
     marker_capacity: Ticks,
+    longest_tail: u64,
+    tail_start: Option<std::sync::Arc<str>>,
     signature_capacity: Ticks,
 }
 
@@ -34,19 +37,29 @@ fn signature(name: &str) -> Option<(&'static str, &str)> {
 }
 
 impl Breakdown {
-    pub(super) fn record(&mut self, name: &Cow<'static, str>, duration: u64) {
-        let target = if name.as_ref() == LIGHTING_OVERFLOW {
+    pub(super) fn record(&mut self, mark: &MarkName, duration: u64) {
+        let name = mark.as_str();
+        let target = if name == LIGHTING_OVERFLOW {
+            // Report only the starting signature of the longest mixed interval.
+            // Later lighting re-entries can already be capped and have no hint.
+            if duration > self.longest_tail {
+                self.longest_tail = duration;
+                self.tail_start = match mark {
+                    MarkName::LightingTail(first) => Some(first.clone()),
+                    _ => None,
+                };
+            }
             &mut self.marker_capacity
-        } else if signature(name).is_none() {
-            &mut self.unclassified
-        } else if let Some(cost) = self.signatures.get_mut(name.as_ref()) {
+        } else if let Some(cost) = self.signatures.get_mut(name) {
             cost.ticks.add(duration);
             return;
+        } else if signature(name).is_none() {
+            &mut self.unclassified
         } else if self.signatures.len() < TRACKED_SIGNATURES {
             let beyond_v7_cap = self.signatures.len() >= V7_SIGNATURE_LIMIT;
             &mut self
                 .signatures
-                .entry(name.clone())
+                .entry(Cow::Owned(name.to_owned()))
                 .or_insert(SignatureCost {
                     ticks: Ticks::default(),
                     beyond_v7_cap,
@@ -67,9 +80,11 @@ impl Breakdown {
         }
         let order =
             |&(kind, id, ticks, _): &(_, _, Ticks, _)| (std::cmp::Reverse(ticks.total), kind, id);
-        rows.sort_unstable_by_key(order);
         let mut ranked_tail = Ticks::default();
         if rows.len() > REPORTED_SIGNATURES {
+            // The key includes the full signature. Partitioning keeps exactly the
+            // same top rows and avoids sorting the hidden tail on every report.
+            rows.select_nth_unstable_by_key(REPORTED_SIGNATURES, order);
             for (_, _, ticks, _) in rows.drain(REPORTED_SIGNATURES..) {
                 ranked_tail.total += ticks.total;
                 ranked_tail.count += ticks.count;
@@ -106,6 +121,11 @@ impl Breakdown {
             .get(pair_key.as_str())
             .map(|cost| cost.ticks)
             .unwrap_or_default();
+        let activate_rays = self
+            .signatures
+            .get(ACTIVATE_RAYS)
+            .map(|cost| cost.ticks)
+            .unwrap_or_default();
         let beyond_v7_cap_ticks: u64 = self
             .signatures
             .values()
@@ -116,9 +136,14 @@ impl Breakdown {
             window, queue, title_presents = frames, lighting_ticks = parent.total,
             lighting_ms_per_present = %parent.per_frame(hz, frames), lighting_spans = parent.count,
             accounted_ticks, detail_rows = rows.len(), tracked_signatures = self.signatures.len(),
+            marker_capacity_ticks = self.marker_capacity.total, marker_capacity_spans = self.marker_capacity.count,
+            marker_capacity_max_span_ticks = self.longest_tail,
+            marker_capacity_max_span_start = self.tail_start.as_deref().unwrap_or("unknown"),
             signature_limit = TRACKED_SIGNATURES, reported_signatures = self.signatures.len().min(REPORTED_SIGNATURES),
             beyond_v7_cap_ticks, pair_ticks = pair.total, pair_spans = pair.count,
-            pair_ms_per_present = %pair.per_frame(hz, frames), "GPU lighting timings"
+            pair_ms_per_present = %pair.per_frame(hz, frames),
+            activate_rays_ticks = activate_rays.total, activate_rays_spans = activate_rays.count,
+            activate_rays_ms_per_present = %activate_rays.per_frame(hz, frames), "GPU lighting timings"
         );
         for (index, (kind, signature, ticks, beyond_v7_cap)) in rows.into_iter().enumerate() {
             tracing::info!(
@@ -136,12 +161,29 @@ mod tests {
     use crate::cardzones::{LIGHTING_PHASE, Mark, PASS_OVERFLOW, START};
 
     #[test]
+    fn capped_intervals_never_credit_the_starting_shader() {
+        let mut detail = Breakdown::default();
+        let label = "lighting draw vertex test";
+        let tail = MarkName::LightingTail(label.into());
+        assert_eq!(tail.as_str(), LIGHTING_OVERFLOW);
+        assert_eq!(tail.to_cow(), LIGHTING_OVERFLOW);
+        detail.record(&tail, 10);
+        detail.record(&MarkName::Lighting(label.into()), 4);
+        assert_eq!(detail.tail_start.as_deref(), Some(label));
+        detail.record(&MarkName::Text(Cow::Borrowed(LIGHTING_OVERFLOW)), 12);
+        assert!(detail.tail_start.is_none());
+        assert_eq!(detail.longest_tail, 12);
+        assert_eq!(detail.marker_capacity.total, 22);
+        assert_eq!(detail.signatures[label].ticks.total, 4);
+    }
+
+    #[test]
     fn only_accepted_parent_ticks_are_split_even_at_capacity() {
         let mut passes = super::super::Breakdown {
             lighting: Some(Breakdown::default()),
             ..Default::default()
         };
-        let mut record = |scope, name, ticks| passes.record(&Mark { scope, name }, ticks);
+        let mut record = |scope, name: Cow<'static, str>, ticks| passes.record(&Mark { scope, name: name.into() }, ticks);
         let phase = Some(LIGHTING_PHASE);
         let draw = || format!("{LIGHTING_DRAW}shader-a").into();
         record(phase, draw(), 5);
@@ -162,7 +204,7 @@ mod tests {
         record(Some("phase 2"), draw(), 104);
 
         let rows = passes.lighting.as_ref().unwrap().rows();
-        let parent = passes.groups["title_phase"][LIGHTING_PHASE];
+        let parent = passes.hot[0];
         assert_eq!(rows.len(), REPORTED_SIGNATURES + 4);
         assert_eq!(rows[0].1, "ranked_tail");
         assert_eq!(

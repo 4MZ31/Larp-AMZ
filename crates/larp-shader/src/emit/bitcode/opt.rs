@@ -650,6 +650,56 @@ impl Module {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
+    fn umin_i32(&self, op: &Op) -> Option<(V, u32)> {
+        let Op::Call(function, args) = op else { return None };
+        let [opcode, value, limit] = args.as_slice() else { return None };
+        if self.funcs[*function as usize].name != "dx.op.binary.i32"
+            || self.int_k(*opcode) != Some((32, 40))
+        {
+            return None;
+        }
+        let (32, limit) = self.int_k(*limit)? else { return None };
+        Some((*value, limit as u32))
+    }
+
+    /// An unsigned upper bound for an i32 through constant shifts and UMin.
+    /// Most translated offsets are a logical shift or a clamped word index
+    /// expanded to bytes. Unknown producers leave every bit possible.
+    fn unsigned_i32_max(&self, value: V, depth: u8) -> u32 {
+        if let Some((32, value)) = self.int_k(value) {
+            return value as u32;
+        }
+        let V::Inst(i) = value else { return u32::MAX };
+        if depth == 0 {
+            return u32::MAX;
+        }
+        let op = &self.insts[i as usize].op;
+        if let Op::Bin(bin @ (Bin::LShr | Bin::Shl), value, shift) = *op
+            && let Some((32, shift @ 0..=31)) = self.int_k(shift)
+        {
+            let upper = self.unsigned_i32_max(value, depth - 1);
+            return match bin {
+                Bin::LShr => upper >> shift,
+                // Shifting left discards high bits; the surviving bits are
+                // bounded by both the original value and the surviving mask.
+                _ => upper.min(u32::MAX >> shift) << shift,
+            };
+        }
+        if let Some((value, limit)) = self.umin_i32(op) {
+            return self.unsigned_i32_max(value, depth - 1).min(limit);
+        }
+        u32::MAX
+    }
+
+    fn redundant_probe_offset_cap(&self, i: u32) -> Option<V> {
+        let (value, limit) = self.umin_i32(&self.insts[i as usize].op)?;
+        // The aligned byte-offset guard and the element-index guard. Keep
+        // descriptor heap bounds out of this transformation.
+        (matches!(limit, 0x7fff_ffc0 | 0x07ff_ffff)
+            && self.unsigned_i32_max(value, 3) <= limit)
+            .then_some(value)
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -995,6 +1045,9 @@ impl Module {
             return false;
         }
         let mut index_kinds = self.heap_index_kinds();
+        // CS_ScreenProbes_ActivateRays: its raw offsets carry redundant
+        // range guards after the word-to-byte conversions.
+        let probe_offset_caps = super::super::by_hash::current_hash() == 0x39f0_e9ae_b156_a61c;
         // Two values that index handles of different kinds stay two (see
         // `heap_index_kinds`); a merge makes the kept one index both kinds.
         let kinds_apart = |kinds: &[u8], i: u32, first: V| {
@@ -1178,7 +1231,13 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                    && let Some(v) = self.simplify(i, &mut changed).or_else(|| {
+                        if probe_offset_caps && index_kinds[i as usize] == 0 {
+                            self.redundant_probe_offset_cap(i)
+                        } else {
+                            None
+                        }
+                    })
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -1591,6 +1650,37 @@ mod tests {
             Op::Load(p) => RefKey::Load(*p),
             _ => return None,
         })
+    }
+
+    #[test]
+    fn probe_offset_caps_require_a_proven_bound() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let ty = m.func_ty(i32t, vec![i32t; 3]);
+        let umin = m.function("dx.op.binary.i32", ty, Some(Attr::ReadNone), false);
+        let block = m.new_block();
+        let any = m.undef(i32t);
+        let opcode = m.i32(40);
+        let five = m.i32(5);
+        let two = m.i32(2);
+        let width = m.i32(32);
+        let byte_limit = m.i32(0x7fff_ffc0);
+        let word_limit = m.i32(0x07ff_ffff);
+        let words = m.bin(block, Bin::LShr, any, five);
+        let bytes = m.bin(block, Bin::Shl, words, two);
+        let may_wrap = m.bin(block, Bin::Shl, any, two);
+        let invalid_shift = m.bin(block, Bin::LShr, any, width);
+        for (value, limit, expected) in [
+            (words, word_limit, Some(words)),
+            (bytes, byte_limit, Some(bytes)),
+            (may_wrap, byte_limit, None),
+            (invalid_shift, byte_limit, None),
+        ] {
+            let V::Inst(cap) = m.call(block, umin, vec![opcode, value, limit]) else {
+                unreachable!()
+            };
+            assert_eq!(m.redundant_probe_offset_cap(cap), expected);
+        }
     }
 
     #[test]
