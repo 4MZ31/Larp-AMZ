@@ -1,16 +1,18 @@
-Larp-AMZ v0.05 for Windows x64 | Radeon v14 preview
+Larp-AMZ v0.06 for Windows x64 | Radeon v15 preview
 
-Unpack the complete archive to a new writable directory. Run configure.cmd and enter the directory containing your own game_scarlett_master.exe. Run series-x.cmd for Series X or series-s.cmd for Series S. Both launchers use the same executable. Shader and pipeline preparation can take time on the first launch.
+Unpack the complete archive to a new writable directory. Open the Larp-AMZ v0.06 folder. Run configure.cmd and enter the directory containing your own game_scarlett_master.exe. Run series-x.cmd for Series X or series-s.cmd for Series S. Both launchers use the same executable. Shader and pipeline preparation can take time on the first launch.
 
 The preset requests FSR 4.1.2 Quality at 2560 x 1440, a 60 FPS game target, XeSS Frame Generation at 2x and motion blur off. Set display_monitor = default in options.ini for automatic placement instead of display 1. Press F10 to adjust graphics settings and F9 for performance data.
+
+This preview changes pipeline scheduling, texture uploads and memory allocation on Radeon. The logs include pipeline wait times, texture activity and CPU and memory samples.
 
 To report a stutter, note the time and exit normally. Keep logs/gpu-timings.log and logs/play.log before restarting. Include logs/play.log.err if present. Include the Series profile, GPU and driver version. Review excerpts for personal information before sharing. Frame lows are computed from rendered frames. In-game performance and stability still need testing.
 
 Optional d4r model M support requires a separate download. Run preparer-d4r.cmd to prepare the model on your PC, then select DLSS in F10. For optional RedDuke support, obtain the upstream RedDuke 1.4.1 package, copy OptiScaler/dlss5nr to bin/dlss5nr, replace its dlss5nr_runtime.dll with options/redduke/dlss5nr_runtime.dll and enable neural rendering in F10. These optional paths are experimental.
 
 Release notes and downloads
-https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.05
+https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.06
 
 Source and frame pacing guide
-https://github.com/4MZ31/Larp-AMZ/tree/v0.05
-https://github.com/4MZ31/Larp-AMZ/blob/v0.05/packaging/windows-radeon/frame-pacing.md
+https://github.com/4MZ31/Larp-AMZ/tree/v0.06
+https://github.com/4MZ31/Larp-AMZ/blob/v0.06/packaging/windows-radeon/frame-pacing.md

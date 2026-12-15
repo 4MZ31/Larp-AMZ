@@ -1273,6 +1273,10 @@ const DRAWS: &str = "draws: ";
 /// Group by the title shaders that produced the active host PSO. A PSO
 /// address is only used to suppress consecutive binds, never as a row label.
 fn lighting_name(p: &crate::pipeline::host::HostPipeline) -> MarkName {
+    // The immutable stages were already validated when this label was built.
+    if let Some(label) = p.lighting_name.get() {
+        return MarkName::Lighting(label.clone());
+    }
     if p.stages.is_empty() || p.stages.iter().any(|s| s.shader.hash.is_empty()) {
         return MarkName::Text(Cow::Borrowed("lighting unlabelled"));
     }

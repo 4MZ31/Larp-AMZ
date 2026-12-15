@@ -45,6 +45,13 @@ track! {
     uploads: UPLOAD, textures: UPLOAD_TEXTURES, objects: UPLOAD_OBJECTS,
     batch: UPLOAD_BATCH, signal: UPLOAD_SIGNAL, tiles: UPLOAD_TILES,
     mips: TEX_MIPS, take: TEX_TAKE, drain: TEX_DRAIN, slots: TEX_SLOTS,
+    mip_gather: MIPS_GATHER, mip_queue: MIPS_QUEUE, mip_record: MIPS_RECORD,
+    mip_submit: MIPS_SUBMIT, mip_retire: MIPS_RETIRE, mip_slots: MIPS_SLOTS,
+    drain_prepare: DRAIN_PREPARE, drain_record: DRAIN_RECORD,
+    drain_submit: DRAIN_SUBMIT, drain_retire: DRAIN_RETIRE, heap_create: HEAP_CREATE,
+    watch: WATCH, flush: FLUSH, snapshots: SNAPSHOTS, card: CARD, sync: SYNC,
+    value: VALUE, stale: STALE, run: RUN, fence: FENCE, settle_lock: SETTLE_LOCK,
+    synchronous: SYNC_SUBMIT, sync_fence: SYNC_FENCE,
     gather: BATCH_GATHER, send: BATCH_SEND, lists: LISTS, lock: LOCK,
     graphics: GRAPHICS, compute: COMPUTE, landing: LAND, capacity: MOST,
     read: READ, origin: ORIGIN_WAIT, display: OTHER_WAIT, xell: XELL,
@@ -61,6 +68,9 @@ struct Row {
     draws: u64,
     dispatches: u64,
     volume: [u64; 3],
+    allocations: [u64; 4],
+    heap_bytes: u64,
+    pressure: Option<pressure::Sample>,
     work: Work,
     trigger_unix_us: Option<u64>,
 }
@@ -111,6 +121,30 @@ impl Trace {
                 buffer_bytes = r.volume[0], buffer_regions = r.volume[1], texture_regions = r.volume[2],
                 "Hitch transfers"
             );
+            tracing::info!(
+                window, seq = r.seq, frame = r.frame, mip_gather_us = w.mip_gather,
+                mip_queue_us = w.mip_queue, mip_record_us = w.mip_record,
+                mip_submit_us = w.mip_submit, mip_retire_us = w.mip_retire,
+                mip_slots_us = w.mip_slots, drain_prepare_us = w.drain_prepare,
+                drain_record_us = w.drain_record, drain_submit_us = w.drain_submit,
+                drain_retire_us = w.drain_retire, allocation_calls = r.allocations[0],
+                requested_bytes = r.allocations[1], allocation_failures = r.allocations[2],
+                allocation_us = r.allocations[3] / 1000, pc_heap_create_us = w.heap_create,
+                pc_heap_bytes = r.heap_bytes, "Hitch textures"
+            );
+            tracing::info!(
+                window, seq = r.seq, frame = r.frame, write_watch_us = w.watch,
+                flush_us = w.flush, snapshots_us = w.snapshots, card_before_us = w.card,
+                sync_us = w.sync, value_us = w.value, stale_us = w.stale, run_us = w.run,
+                fence_us = w.fence, settle_lock_us = w.settle_lock,
+                synchronous_us = w.synchronous, sync_fence_us = w.sync_fence,
+                sample_unix_us = r.pressure.map(|m| m.unix_us),
+                commit_headroom_mib = r.pressure.map(|m| m.margin_mib),
+                commit_limit_mib = r.pressure.map(|m| m.limit_mib),
+                private_mib = r.pressure.and_then(|m| m.private_mib),
+                process_faults = r.pressure.and_then(|m| m.faults),
+                compact_heaps = r.pressure.map(|m| m.compact), "Hitch CPU and memory"
+            );
         }
     }
 }
@@ -118,6 +152,8 @@ impl Trace {
 struct History {
     last: Work,
     volume: [u64; 3],
+    allocations: [u64; 4],
+    heap_bytes: u64,
     draws: u64,
     dispatches: u64,
     seq: u64,
@@ -129,7 +165,7 @@ struct History {
 impl History {
     fn new() -> Self {
         Self {
-            last: Work::default(), volume: [0; 3], draws: 0, dispatches: 0, seq: 0,
+            last: Work::default(), volume: [0; 3], allocations: [0; 4], heap_bytes: 0, draws: 0, dispatches: 0, seq: 0,
             before: VecDeque::with_capacity(BEFORE), remaining: 0,
             pending: Trace { rows: Vec::with_capacity(BUDGET), ..Trace::default() },
         }
@@ -184,6 +220,11 @@ pub(crate) fn presented(now: Instant, elapsed: Duration) {
     let totals = crate::host::transfers::totals();
     let previous = std::mem::replace(&mut h.volume, totals);
     let volume = std::array::from_fn(|i| totals[i].wrapping_sub(previous[i]));
+    let made = crate::host::transfers::texture_allocations();
+    let previous = std::mem::replace(&mut h.allocations, made);
+    let allocations = std::array::from_fn(|i| made[i].wrapping_sub(previous[i]));
+    let bytes = pressure::heap_bytes();
+    let heap_bytes = bytes.wrapping_sub(std::mem::replace(&mut h.heap_bytes, bytes));
     let draws = crate::draw::drawn();
     let dispatches = crate::draw::dispatched();
     let draws = draws.wrapping_sub(std::mem::replace(&mut h.draws, draws));
@@ -201,7 +242,8 @@ pub(crate) fn presented(now: Instant, elapsed: Duration) {
     });
     h.observe(Row {
         seq, frame: crate::frame::current(), interval, inside, draws, dispatches,
-        work: delta, volume, trigger_unix_us,
+        work: delta, volume, trigger_unix_us, allocations, heap_bytes,
+        pressure: pressure::last(),
     });
 }
 

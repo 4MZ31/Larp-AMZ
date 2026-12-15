@@ -17,10 +17,7 @@ if (-not (Test-Path -LiteralPath $runtime)) {
     if ($LASTEXITCODE -ne 0) { throw 'Failed to extract d4r.' }
     $staged = Join-Path $work 'd4r'
     Copy-Item -LiteralPath (Join-Path $work 'install.ps1') -Destination $staged -Force
-    $ini = Join-Path $staged 'd4r.ini'
-    $config = [IO.File]::ReadAllText($ini)
-    $config = $config.Replace('Model = K', 'Model = M').Replace('[Env]', "[Env]`r`nD4R_DX_NET = dxil")
-    [IO.File]::WriteAllText($ini, $config, (New-Object Text.UTF8Encoding($false)))
+    Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'profils\d4r.ini') -Destination (Join-Path $staged 'd4r.ini') -Force
     [IO.Directory]::Move($staged, $runtime)
     Remove-Item -LiteralPath $archive
 }

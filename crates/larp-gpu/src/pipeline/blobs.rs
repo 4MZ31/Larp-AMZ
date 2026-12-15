@@ -700,16 +700,19 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let found = store.map_or(Found::Absent, |store| read(store, name));
+    super::make::latency::lookup(began.elapsed());
+    let (found, replace) = match found {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
                 create(Some(&blob))
             };
+            let driver = created.elapsed();
+            super::make::latency::driver(driver, true);
             match made {
                 Ok(pso) => {
-                    let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
@@ -754,9 +757,11 @@ fn pipeline_in<T>(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        create(None)
     };
     let driver = created.elapsed();
+    super::make::latency::driver(driver, false);
+    let pso = pso?;
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);

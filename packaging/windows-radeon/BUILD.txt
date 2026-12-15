@@ -1,14 +1,16 @@
-Larp-AMZ v0.05 (Radeon v14) | Windows x64 preview
-Public source https://github.com/4MZ31/Larp-AMZ/tree/v0.05
-SHA-256 bin/larp.exe 8659243f1f1a80eaba89ac92d2420b2bdcdf38dbf0ead40a713071f2c1e2590f
+Larp-AMZ v0.06 (Radeon v15) | Windows x64 preview
+Public source https://github.com/4MZ31/Larp-AMZ/tree/v0.06
+SHA-256 bin/larp.exe 06e525491597bd26fdba80f3e2ed55ad6d604cc903507842eb78822dcefb5681
 Rust 1.98.1 · cargo build --locked --offline --release -j 1 -p larp · LTO disabled
 FSR 4.1.2 Quality · 2560 × 1440 output · target 60 FPS · XeSS Frame Generation 2×
 XeSS SDK 3.0.2 · XeSS-FG 1.3.1.78 · XeLL 1.3.2.10
 Both launchers enable LARP_GPU_STAGE_TIMES, LARP_GPU_PASS_TIMES and LARP_GPU_LIGHTING_TIMES.
-Lighting signatures: 4096 tracked per queue/window, 128 most expensive listed; v7 GPU marker budget.
+Lighting profiling tracks 4096 signatures per queue and window and lists the 128 most expensive. The GPU marker budget remains unchanged.
 SHA-256 bin/lighting-unit-w.gs.dxil d7268096efebccd96529ee993ef5bcfd01fbe00d7e2c7164ef97b5baea0d56e5
-Lighting pair: vertex 25ebc92075b62822 + pixel 48e74d16cbfa45e3 · Windows AMD · geometry shader for unit clip-space W
+Windows AMD lighting pair 25ebc92075b62822 + 48e74d16cbfa45e3 uses the geometry shader for unit clip-space W.
 ScreenProbes ActivateRays optimization and generic indirect dispatch clamp.
-The shader translator changed since v0.0.4. Allow time for shader and pipeline preparation.
+SHA-256 bin/radeon/lighting-unit-w.gs.dxil d7268096efebccd96529ee993ef5bcfd01fbe00d7e2c7164ef97b5baea0d56e5
+Radeon v15 updates pipeline scheduling, texture uploads and heap sizing under memory pressure.
+Shader and pipeline cache keys remain unchanged from v0.05.
 Detailed timings are written to logs/gpu-timings.log. Both profiles use Windows display 1 by default.
 The release was compiled offline. In-game performance and stability remain unverified.

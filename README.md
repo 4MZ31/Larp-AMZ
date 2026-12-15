@@ -1,12 +1,12 @@
 # Larp-AMZ for AMD Radeon
 
-[Download v0.05 for Windows x64](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.05/Larp-AMZ-v0.05-Windows-x64.zip) · [Release notes](https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.05) · [SHA-256 checksums](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.05/SHA256SUMS.txt) · [Source ZIP](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.05/Larp-AMZ-v0.05-source.zip)
+[Download v0.06 for Windows x64](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.06/Larp-AMZ-v0.06-Windows-x64.zip) · [Release notes](https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.06) · [SHA-256 checksums](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.06/SHA256SUMS.txt) · [Source ZIP](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.06/Larp-AMZ-v0.06-source.zip)
 
-Larp-AMZ is a Windows x64 build of the LARP compatibility layer for AMD Radeon. This **v0.05 preview** brings the Radeon v14 changes to the public branch. It reduces temporary allocations during transfers and adds frame-by-frame diagnostics for stutters. Performance and stability still need in-game testing.
+Larp-AMZ is a Windows x64 build of the LARP compatibility layer for AMD Radeon. The **v0.06 preview** brings Radeon v15 to the public branch. It prioritizes mesh pipelines during gameplay, reuses texture upload references and adjusts new buffer allocations when Windows has little memory left to commit. In-game testing is in progress.
 
 ## Play with the included preset
 
-1. Download the **Windows x64** ZIP and extract it to a new writable folder. Keep your previous installation and saves separate. You need your own game files.
+1. Download the **Windows x64** ZIP and extract it to a new writable folder. Open the extracted `Larp-AMZ v0.06` folder. Keep your previous installation and saves separate. You need your own game files.
 2. Run `configure.cmd` and select the folder containing `game_scarlett_master.exe`.
 3. Start `series-s.cmd` for Series S or `series-x.cmd` for Series X. Both launchers use the same executable. The first launch may take longer while shaders and pipelines are prepared.
 4. Use **F10** for graphics settings and **F9** for performance information.
@@ -14,6 +14,8 @@ Larp-AMZ is a Windows x64 build of the LARP compatibility layer for AMD Radeon. 
 The preset requests FSR 4.1.2 Quality at 2560 × 1440, a 60 FPS game target, XeSS Frame Generation at 2× and motion blur off. Actual upscaling and frame generation depend on hardware and driver support. The launchers request Windows display 1. Set `display_monitor = default` in `options.ini` for automatic placement.
 
 ## Help investigate stutters
+
+Use `PSO wait breakdown` to investigate long pipeline waits. Match `Hitch textures` with `Hitch CPU and memory` by process and sequence number to see what happened around a stutter.
 
 Repeat a route with the same Series profile and graphics settings. Record your GPU, driver, session length and the approximate time of any visible stutter. Exit normally and keep the logs before starting again. Review files for personal information before sharing excerpts.
 
@@ -28,7 +30,7 @@ Repeat a route with the same Series profile and graphics settings. Record your G
 
 ## Build from source
 
-Use the [v0.05 source tree](https://github.com/4MZ31/Larp-AMZ/tree/v0.05) and the Rust toolchain pinned in `rust-toolchain.toml`. From the repository root in PowerShell, run
+Use the [v0.06 source tree](https://github.com/4MZ31/Larp-AMZ/tree/v0.06) and the Rust toolchain pinned in `rust-toolchain.toml`. From the repository root in PowerShell, run
 
 ```powershell
 $env:CARGO_PROFILE_RELEASE_LTO = 'false'

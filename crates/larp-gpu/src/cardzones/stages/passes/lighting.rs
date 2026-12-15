@@ -2,8 +2,8 @@
 use super::Ticks;
 use crate::cardzones::{LIGHTING_DISPATCH, LIGHTING_DRAW, LIGHTING_OVERFLOW, MarkName};
 use crate::draw::lighting_probe::{PIXEL, VERTEX};
-use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // Per queue and reporting window. These limits apply after GPU timestamps land.
 const TRACKED_SIGNATURES: usize = 4096;
@@ -11,18 +11,32 @@ const REPORTED_SIGNATURES: usize = 128;
 const V7_SIGNATURE_LIMIT: usize = 128;
 const ACTIVATE_RAYS: &str = "lighting dispatch compute 39f0e9aeb156a61c";
 
+// A busy five-second RX 7800 XT window contained 83,572 spans for 445
+// signatures. Use a 4 KiB direct index on the landing thread. Zero means
+// empty. Every entry refers to an immutable label owned by this window.
+const SLOTS: usize = 2048;
+const _: () = assert!(TRACKED_SIGNATURES <= u16::MAX as usize);
+
+fn slot(label: &str) -> usize {
+    let address = label.as_ptr() as usize;
+    ((address >> 4) ^ (address >> 15)) % SLOTS
+}
+
 struct SignatureCost {
+    label: Arc<str>,
     ticks: Ticks,
-    beyond_v7_cap: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Breakdown {
-    signatures: HashMap<Cow<'static, str>, SignatureCost>,
+    signatures: HashMap<Arc<str>, usize>,
+    costs: Vec<SignatureCost>,
+    recent: Vec<u16>,
+    direct_hits: u64,
     unclassified: Ticks,
     marker_capacity: Ticks,
     longest_tail: u64,
-    tail_start: Option<std::sync::Arc<str>>,
+    tail_start: Option<Arc<str>>,
     signature_capacity: Ticks,
 }
 
@@ -38,6 +52,23 @@ fn signature(name: &str) -> Option<(&'static str, &str)> {
 
 impl Breakdown {
     pub(super) fn record(&mut self, mark: &MarkName, duration: u64) {
+        // Most PSOs keep the same Arc across frames. Never use an address
+        // alone as identity: check the owning Arc on every hit. On a
+        // collision or a different PSO, the full label is authoritative.
+        if let MarkName::Lighting(label) = mark {
+            let slot = slot(label);
+            if self.recent.is_empty() {
+                self.recent.resize(SLOTS, 0);
+            }
+            if let Some(i) = self.recent[slot].checked_sub(1) {
+                let cost = &mut self.costs[usize::from(i)];
+                if Arc::ptr_eq(&cost.label, label) {
+                    cost.ticks.add(duration);
+                    self.direct_hits += 1;
+                    return;
+                }
+            }
+        }
         let name = mark.as_str();
         let target = if name == LIGHTING_OVERFLOW {
             // Report only the starting signature of the longest mixed interval.
@@ -50,21 +81,23 @@ impl Breakdown {
                 };
             }
             &mut self.marker_capacity
-        } else if let Some(cost) = self.signatures.get_mut(name) {
-            cost.ticks.add(duration);
+        } else if let Some(&i) = self.signatures.get(name) {
+            self.costs[i].ticks.add(duration);
             return;
         } else if signature(name).is_none() {
             &mut self.unclassified
         } else if self.signatures.len() < TRACKED_SIGNATURES {
-            let beyond_v7_cap = self.signatures.len() >= V7_SIGNATURE_LIMIT;
-            &mut self
-                .signatures
-                .entry(Cow::Owned(name.to_owned()))
-                .or_insert(SignatureCost {
-                    ticks: Ticks::default(),
-                    beyond_v7_cap,
-                })
-                .ticks
+            let i = self.costs.len();
+            let label = match mark {
+                MarkName::Lighting(label) => {
+                    self.recent[slot(label)] = (i + 1) as u16;
+                    label.clone()
+                }
+                _ => Arc::from(name),
+            };
+            self.signatures.insert(label.clone(), i);
+            self.costs.push(SignatureCost { label, ticks: Ticks::default() });
+            &mut self.costs[i].ticks
         } else {
             &mut self.signature_capacity
         };
@@ -73,9 +106,9 @@ impl Breakdown {
 
     fn rows(&self) -> Vec<(&str, &str, Ticks, Option<bool>)> {
         let mut rows = Vec::with_capacity(self.signatures.len() + 4);
-        for (name, cost) in &self.signatures {
-            if let Some((kind, id)) = signature(name) {
-                rows.push((kind, id, cost.ticks, Some(cost.beyond_v7_cap)));
+        for (i, cost) in self.costs.iter().enumerate() {
+            if let Some((kind, id)) = signature(&cost.label) {
+                rows.push((kind, id, cost.ticks, Some(i >= V7_SIGNATURE_LIMIT)));
             }
         }
         let order =
@@ -119,23 +152,24 @@ impl Breakdown {
         let pair = self
             .signatures
             .get(pair_key.as_str())
-            .map(|cost| cost.ticks)
+            .map(|&i| self.costs[i].ticks)
             .unwrap_or_default();
         let activate_rays = self
             .signatures
             .get(ACTIVATE_RAYS)
-            .map(|cost| cost.ticks)
+            .map(|&i| self.costs[i].ticks)
             .unwrap_or_default();
         let beyond_v7_cap_ticks: u64 = self
-            .signatures
-            .values()
-            .filter(|cost| cost.beyond_v7_cap)
+            .costs
+            .iter()
+            .skip(V7_SIGNATURE_LIMIT)
             .map(|cost| cost.ticks.total)
             .sum();
         tracing::info!(
             window, queue, title_presents = frames, lighting_ticks = parent.total,
             lighting_ms_per_present = %parent.per_frame(hz, frames), lighting_spans = parent.count,
             accounted_ticks, detail_rows = rows.len(), tracked_signatures = self.signatures.len(),
+            signature_direct_hits = self.direct_hits,
             marker_capacity_ticks = self.marker_capacity.total, marker_capacity_spans = self.marker_capacity.count,
             marker_capacity_max_span_ticks = self.longest_tail,
             marker_capacity_max_span_start = self.tail_start.as_deref().unwrap_or("unknown"),
@@ -158,7 +192,28 @@ impl Breakdown {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::borrow::Cow;
     use crate::cardzones::{LIGHTING_PHASE, Mark, PASS_OVERFLOW, START};
+
+    #[test]
+    fn direct_lookup_checks_identity_and_combines_equal_labels() {
+        let mut detail = Breakdown::default();
+        let first = MarkName::Lighting(ACTIVATE_RAYS.into());
+        let second = MarkName::Lighting("lighting draw vertex test".into());
+        detail.record(&first, 5);
+        detail.record(&first, 7);
+        assert_eq!(detail.direct_hits, 1);
+        detail.record(&second, 11);
+        // Force a collision regardless of allocator alignment.
+        detail.recent[slot(first.as_str())] = 2;
+        detail.record(&first, 13);
+        detail.record(&MarkName::Lighting(ACTIVATE_RAYS.into()), 17);
+        assert_eq!(detail.direct_hits, 1);
+        assert_eq!(detail.signatures.len(), 2);
+        let rows = detail.rows();
+        assert_eq!((rows[0].2.total, rows[0].2.count), (42, 4));
+        assert_eq!((rows[1].2.total, rows[1].2.count), (11, 1));
+    }
 
     #[test]
     fn capped_intervals_never_credit_the_starting_shader() {
@@ -174,7 +229,7 @@ mod tests {
         assert!(detail.tail_start.is_none());
         assert_eq!(detail.longest_tail, 12);
         assert_eq!(detail.marker_capacity.total, 22);
-        assert_eq!(detail.signatures[label].ticks.total, 4);
+        assert_eq!(detail.costs[detail.signatures[label]].ticks.total, 4);
     }
 
     #[test]

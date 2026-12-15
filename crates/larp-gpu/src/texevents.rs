@@ -1094,7 +1094,13 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
-    let made = make_upload(want)?;
+    let bytes = match want { Want::Arena => ARENA, Want::Own(size) => size };
+    let start = crate::cardzones::stage_times().then(std::time::Instant::now);
+    let made = make_upload(want);
+    if let Some(start) = start {
+        crate::host::transfers::texture_allocation(start, bytes, made.is_none());
+    }
+    let made = made?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
@@ -2591,8 +2597,13 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
 
 /// The title slots whose host slot shows a texture of the entry at
 /// `address` (a mip handle's, `crate::mips`).
-pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+pub(crate) fn slots_showing(address: u64, slots: &mut Vec<u64>) {
+    slots.clear();
+    with_registry(|r| {
+        if let Some(v) = r.by_address.get(&address) {
+            slots.extend(v.iter().map(|(h, _)| *h));
+        }
+    });
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -3581,8 +3592,8 @@ unsafe impl Send for Upload {}
 impl Upload {
     /// The upload memory it copies from, to hold until its submission
     /// finished.
-    pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
-        self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
+    pub(crate) fn buffer(&self) -> Option<&ID3D12Resource> {
+        self.from.as_ref().map(|(buffer, _, _)| buffer)
     }
 
     /// The upload buffer, and per subresource of the host texture the

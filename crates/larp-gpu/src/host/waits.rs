@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 mod hitches;
+mod pressure;
+pub(crate) use pressure::{compact_heaps, pc_heap_call, sample_memory};
 pub(crate) use hitches::{enter_present, presented};
 
 pub(super) struct Counter {
@@ -93,6 +95,17 @@ counters! {
     UPLOAD_SIGNAL: "Upload", "signal";
     UPLOAD_TILES: "Upload", "tiles";
     TEX_MIPS: "Texture", "mips";
+    MIPS_GATHER: "Mips", "gather";
+    MIPS_QUEUE: "Mips", "queue";
+    MIPS_RECORD: "Mips", "record";
+    MIPS_SUBMIT: "Mips", "submit";
+    MIPS_RETIRE: "Mips", "retire";
+    MIPS_SLOTS: "Mips", "slots";
+    DRAIN_PREPARE: "Drain", "prepare";
+    DRAIN_RECORD: "Drain", "record";
+    DRAIN_SUBMIT: "Drain", "submit";
+    DRAIN_RETIRE: "Drain", "retire";
+    HEAP_CREATE: "Allocation", "create_pc_heap";
     TEX_TAKE: "Texture", "take";
     TEX_DRAIN: "Texture", "drain";
     TEX_SLOTS: "Texture", "slots";
@@ -190,6 +203,7 @@ pub(crate) struct Snapshot {
     samples: [Sample; ALL.len()],
     transfers: super::transfers::Snapshot,
     rt: [u64; 3],
+    heaps: [u64; 2],
     trace: hitches::Trace,
 }
 
@@ -198,6 +212,7 @@ pub(crate) fn take() -> Snapshot {
         samples: std::array::from_fn(|i| ALL[i].take()),
         transfers: super::transfers::take(),
         rt: crate::rt::take_batch_stats(),
+        heaps: pressure::take(),
         trace: hitches::take(),
     }
 }
@@ -205,6 +220,10 @@ pub(crate) fn take() -> Snapshot {
 impl Snapshot {
     pub(crate) fn report(&self, window: u64, frames: u64) {
         self.trace.report(window);
+        let [pc_heap_bytes, compact_heaps] = self.heaps;
+        if pc_heap_bytes != 0 || compact_heaps != 0 {
+            tracing::info!(window, pc_heap_bytes, compact_heaps, "Host system heap creations");
+        }
         self.transfers.report(window, frames);
         let [batches, descriptions, unordered] = self.rt;
         if batches != 0 || descriptions != 0 || unordered != 0 {

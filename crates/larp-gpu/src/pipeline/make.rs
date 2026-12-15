@@ -38,6 +38,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
+
+pub(super) mod latency;
 use super::host::{GraphicsState, HostPipeline};
 
 // Most listed graphics recipes only warm their disk blobs. Keep the PSO and
@@ -175,6 +177,7 @@ impl Pending {
             done.notify_all();
             return;
         }
+        let timing = latency::start(self);
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -284,7 +287,9 @@ impl Pending {
             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
-            let _ = self.made.set(made.map(Box::new));
+            let pipeline = made.map(Box::new);
+            latency::publishing(self, timing);
+            let _ = self.made.set(pipeline);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -948,7 +953,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64, warm_claim: bool) {
             }
         }
     }
-    let waited = started.elapsed();
+    let resumed = Instant::now();
+    let waited = resumed.duration_since(started);
     let waited_us = waited.as_micros() as u64;
     BLOCKED_US.fetch_add(waited_us, Ordering::Relaxed);
     let playing = PHASES_DONE.load(Ordering::Relaxed) && !holding_input();
@@ -960,6 +966,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64, warm_claim: bool) {
             LIVE_WORKER_MAX_US.fetch_max(waited_us, Ordering::Relaxed);
             LIVE_WORKER_COUNT.fetch_add(1, Ordering::Relaxed);
         }
+    }
+    if playing && !here {
+        latency::report(p, frame, started, resumed);
     }
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
@@ -1238,9 +1247,11 @@ fn feeder() {
                 tell_episode();
                 // Observe pressure even in stretches without a new PSO. Keep
                 // the one-way safety latch independent of profiling settings.
-                if (report_memory || !DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
+                let native_amd = native_amd_ready();
+                if (report_memory || native_amd || !DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
                     && let Some(commit) = SystemCommit::sample()
                 {
+                    crate::host::waits::sample_memory(commit.headroom(), commit.limit, native_amd);
                     observe_drawn_commit(&commit);
                     if report_memory {
                         memory.record(commit, crate::frame::current());
@@ -2075,12 +2086,35 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+// The watchdog starts before D3D12. Never create a device on it, or
+// cache a negative result just because the host is not initialized yet.
+fn native_amd_ready() -> bool {
+    static NATIVE: OnceLock<bool> = OnceLock::new();
+    crate::host::host_if_initialized().is_some_and(|host| {
+        *NATIVE.get_or_init(|| !crate::host::on_wine() && host.is_amd())
+    })
+}
+
+// A new in-play mesh PSO can take hundreds of milliseconds. Start it
+// before speculative graphics jobs and run it at normal priority from
+// the outset, without bypassing a requested job or retaining a new PSO.
+fn live_mesh(p: &Pending) -> bool {
+    PHASES_DONE.load(Ordering::Relaxed)
+        && !AT_PHASES.load(Ordering::Relaxed)
+        && !holding_input()
+        && p.base.is_none()
+        && !p.warmed.load(Ordering::Relaxed)
+        && p.shaders.iter().any(|s| s.stage == "mesh")
+        && native_amd_ready()
+}
+
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
     /// lane in the order queued: largest shaders first took a quarter
     /// longer, 2,164 s against 1,731 s for the whole set made anew.)
     compute_queued: VecDeque<Arc<Pending>>,
+    live_mesh: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
 }
@@ -2089,6 +2123,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             compute_queued: VecDeque::new(),
+            live_mesh: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
         }
@@ -2096,7 +2131,12 @@ impl Queue {
 
     /// Queues a pipeline, or puts a queued one among those asked for.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
+    #[cfg(test)]
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
+        self.push_ordered(p, priority, false)
+    }
+
+    fn push_ordered(&mut self, p: &Arc<Pending>, priority: u8, prefer_mesh: bool) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -2106,6 +2146,8 @@ impl Queue {
             self.requested.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
+        } else if prefer_mesh {
+            self.live_mesh.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -2141,6 +2183,10 @@ impl Queue {
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
             .or_else(|| {
+                std::iter::from_fn(|| self.live_mesh.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            })
+            .or_else(|| {
                 std::iter::from_fn(|| self.queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })?;
@@ -2166,9 +2212,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
+    let prefer_mesh = priority == QUEUED && live_mesh(p);
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
+    if let Some(new) = queue.push_ordered(p, priority, prefer_mesh) {
         if new {
+            latency::queued(p);
             count_queued();
         }
         AVAILABLE.notify_one();
@@ -2625,7 +2673,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             // while it is held at its menu, where it has little to do
             // ([`raise_in_hold`]); not over a raise a waiter made meanwhile
             // ([`set_own_priority`]).
-            let want = raised_now(holding_input(), raise_in_hold());
+            let want = raised_now(holding_input(), raise_in_hold()) || live_mesh(&p);
             raised = set_own_priority(lock, mark, raised, want, |normal| {
                 set_own_thread_priority(normal);
             });
@@ -3517,6 +3565,24 @@ mod tests {
         assert_eq!(queue.push(&v2, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn live_mesh_lane_keeps_demand_and_compute_first_and_respects_claims() {
+        let mut queue = Queue::new();
+        let other = pending("vertex", "other");
+        let mesh = pending("mesh", "mesh");
+        let claimed = pending("mesh", "claimed");
+        let wanted = pending("mesh", "wanted");
+        let compute = pending("compute", "compute");
+        queue.push(&other, QUEUED);
+        for p in [&mesh, &claimed, &wanted] {
+            assert_eq!(queue.push_ordered(p, QUEUED, true), Some(true));
+        }
+        queue.push(&compute, QUEUED);
+        assert_eq!(queue.claim(&claimed, false), Some(false));
+        assert_eq!(queue.push(&wanted, REQUESTED), Some(false));
+        assert_eq!(drained(&mut queue), ["wanted", "compute", "mesh", "other"]);
     }
 
     #[test]
