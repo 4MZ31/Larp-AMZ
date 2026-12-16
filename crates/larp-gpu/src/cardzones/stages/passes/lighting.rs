@@ -10,6 +10,8 @@ const TRACKED_SIGNATURES: usize = 4096;
 const REPORTED_SIGNATURES: usize = 128;
 const V7_SIGNATURE_LIMIT: usize = 128;
 const ACTIVATE_RAYS: &str = "lighting dispatch compute 39f0e9aeb156a61c";
+// CS_IrradianceCache_Shade measured on the night route. Count it in every scene.
+const NIGHT_COMPUTE: &str = "lighting dispatch compute a53a7977fe762268";
 
 // A busy five-second RX 7800 XT window contained 83,572 spans for 445
 // signatures. Use a 4 KiB direct index on the landing thread. Zero means
@@ -62,7 +64,7 @@ impl Breakdown {
             }
             if let Some(i) = self.recent[slot].checked_sub(1) {
                 let cost = &mut self.costs[usize::from(i)];
-                if Arc::ptr_eq(&cost.label, label) {
+                if Arc::ptr_eq(&cost.label, label) || cost.label.as_ref() == label.as_ref() {
                     cost.ticks.add(duration);
                     self.direct_hits += 1;
                     return;
@@ -82,6 +84,12 @@ impl Breakdown {
             }
             &mut self.marker_capacity
         } else if let Some(&i) = self.signatures.get(name) {
+            // A collision used to defeat the direct lookup for the rest
+            // of the window. Repair it for the most recent PSO, including
+            // a distinct allocation with the same full shader signature.
+            if let MarkName::Lighting(label) = mark {
+                self.recent[slot(label)] = (i + 1) as u16;
+            }
             self.costs[i].ticks.add(duration);
             return;
         } else if signature(name).is_none() {
@@ -137,6 +145,10 @@ impl Breakdown {
         rows
     }
 
+    fn measured(&self, label: &str) -> Ticks {
+        self.signatures.get(label).map(|&i| self.costs[i].ticks).unwrap_or_default()
+    }
+
     pub(super) fn report(
         &self,
         window: u64,
@@ -149,16 +161,9 @@ impl Breakdown {
         let accounted_ticks: u64 = rows.iter().map(|row| row.2.total).sum();
         // Read the full window map before the top-128 display cutoff.
         let pair_key = format!("{LIGHTING_DRAW}vertex {VERTEX} + pixel {PIXEL}");
-        let pair = self
-            .signatures
-            .get(pair_key.as_str())
-            .map(|&i| self.costs[i].ticks)
-            .unwrap_or_default();
-        let activate_rays = self
-            .signatures
-            .get(ACTIVATE_RAYS)
-            .map(|&i| self.costs[i].ticks)
-            .unwrap_or_default();
+        let pair = self.measured(&pair_key);
+        let activate_rays = self.measured(ACTIVATE_RAYS);
+        let night = self.measured(NIGHT_COMPUTE);
         let beyond_v7_cap_ticks: u64 = self
             .costs
             .iter()
@@ -176,6 +181,8 @@ impl Breakdown {
             signature_limit = TRACKED_SIGNATURES, reported_signatures = self.signatures.len().min(REPORTED_SIGNATURES),
             beyond_v7_cap_ticks, pair_ticks = pair.total, pair_spans = pair.count,
             pair_ms_per_present = %pair.per_frame(hz, frames),
+            night_compute_ticks = night.total, night_compute_spans = night.count,
+            night_compute_ms_per_present = %night.per_frame(hz, frames),
             activate_rays_ticks = activate_rays.total, activate_rays_spans = activate_rays.count,
             activate_rays_ms_per_present = %activate_rays.per_frame(hz, frames), "GPU lighting timings"
         );
@@ -196,6 +203,22 @@ mod tests {
     use crate::cardzones::{LIGHTING_PHASE, Mark, PASS_OVERFLOW, START};
 
     #[test]
+    fn night_compute_survives_ranking_without_charging_the_overflow() {
+        let mut detail = Breakdown::default();
+        for i in 0..REPORTED_SIGNATURES {
+            detail.record(&MarkName::Lighting(format!("{LIGHTING_DISPATCH}compute {i}").into()), 100);
+        }
+        let mark = MarkName::Lighting(NIGHT_COMPUTE.into());
+        detail.record(&mark, 4);
+        detail.record(&mark, 6);
+        detail.record(&MarkName::LightingTail(NIGHT_COMPUTE.into()), 30);
+        assert!(detail.rows().iter().any(|r| r.1 == "ranked_tail" && r.2.total == 10));
+        let actual = detail.measured(NIGHT_COMPUTE);
+        assert_eq!((actual.count, actual.total), (2, 10));
+        assert_eq!(detail.measured(ACTIVATE_RAYS).count, 0);
+    }
+
+    #[test]
     fn direct_lookup_checks_identity_and_combines_equal_labels() {
         let mut detail = Breakdown::default();
         let first = MarkName::Lighting(ACTIVATE_RAYS.into());
@@ -207,11 +230,17 @@ mod tests {
         // Force a collision regardless of allocator alignment.
         detail.recent[slot(first.as_str())] = 2;
         detail.record(&first, 13);
-        detail.record(&MarkName::Lighting(ACTIVATE_RAYS.into()), 17);
+        assert_eq!(detail.recent[slot(first.as_str())], 1);
         assert_eq!(detail.direct_hits, 1);
+        detail.record(&first, 17);
+        let variant = MarkName::Lighting(ACTIVATE_RAYS.into());
+        detail.recent[slot(variant.as_str())] = 0;
+        detail.record(&variant, 2);
+        detail.record(&variant, 3);
+        assert_eq!(detail.direct_hits, 3);
         assert_eq!(detail.signatures.len(), 2);
         let rows = detail.rows();
-        assert_eq!((rows[0].2.total, rows[0].2.count), (42, 4));
+        assert_eq!((rows[0].2.total, rows[0].2.count), (47, 6));
         assert_eq!((rows[1].2.total, rows[1].2.count), (11, 1));
     }
 

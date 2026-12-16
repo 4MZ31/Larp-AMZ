@@ -42,15 +42,16 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
-//! **The lock.** `POOLS` protects the table of heaps and their free pieces.
+//! **Locks.** Each kind has a separate lock for its heaps and free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -114,23 +115,96 @@ struct Pool {
     heaps: Vec<Option<Heap>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
+    creating: bool,
+    demand: Option<Demand>,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+static POOLS: [Mutex<Pool>; 4] = [const {
+    Mutex::new(Pool { heaps: Vec::new(), refused: false, creating: false, demand: None })
+}; 4];
+
+static READY: [Condvar; 4] = [const { Condvar::new() }; 4];
+static COALESCE: AtomicBool = AtomicBool::new(false);
+const RETRY: Duration = Duration::from_millis(2);
+
+#[derive(Default)]
+struct Demand {
+    starts: u64,
+    reused: u64,
+    fallback: u64,
+    fallback_bytes: u64,
+    wait_us: u64,
+    peak: u64,
+    source: Option<crate::hostmem::Pool>,
+    frame: u64,
+}
+
+// The host feeder knows the adapter without probing the device under a pool
+// lock. Report only misses. Never log inside the pool or block the feeder.
+pub(crate) fn sample_demand(native_amd: bool) {
+    COALESCE.store(native_amd, Ordering::Relaxed);
+    if !native_amd || !crate::cardzones::stage_times() {
+        return;
+    }
+    for (i, kind) in [(Kind::Upload, "upload"), (Kind::ReadBack, "readback"), (Kind::Shared, "shared")] {
+        if let Some(d) = POOLS[i as usize].try_lock().ok().and_then(|mut p| p.demand.take()) {
+            tracing::info!(
+                kind, starts = d.starts, reused_after_wait = d.reused, fallback = d.fallback,
+                fallback_bytes = d.fallback_bytes, wait_us = d.wait_us, peak_request_bytes = d.peak,
+                peak_pool = ?d.source, peak_frame = d.frame, "Host system heap demand"
+            );
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Miss {
+    Create,
+    Retry,
+    Commit,
+}
+
+impl Pool {
+    fn miss(&mut self, waited: bool) -> Miss {
+        if !self.creating {
+            self.creating = true;
+            Miss::Create
+        } else if waited {
+            Miss::Commit
+        } else {
+            Miss::Retry
+        }
+    }
+
+    fn finish(&mut self, kind: Kind, leader: bool) {
+        if leader {
+            self.creating = false;
+            READY[kind as usize].notify_all();
+        }
+    }
+}
+
+#[test]
+fn concurrent_system_requests_retry_only_once_and_leave_the_creator_in_charge() {
+    let mut pool = Pool::default();
+    assert_eq!(pool.miss(false), Miss::Create);
+    pool.finish(Kind::Upload, false); // A pre-policy creation finishes.
+    for _ in 1..12 {
+        assert_eq!(pool.miss(false), Miss::Retry);
+        assert_eq!(pool.miss(true), Miss::Commit);
+    }
+    pool.finish(Kind::Upload, true);
+    assert_eq!(pool.miss(true), Miss::Create); // New heap already full.
+}
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
-    POOLS.lock().unwrap_or_else(|e| e.into_inner())
+fn lock_pool(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
+    POOLS[kind].lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[test]
@@ -153,19 +227,24 @@ fn pressure_only_shrinks_new_system_heaps() {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. On native Radeon, give a concurrent system allocation
+/// one chance to share a new heap or reuse returned space. If the driver is
+/// still busy, fall back to the caller's exact-size buffer (at most MOST)
+/// rather than queueing another 64 or 128 MiB allocation.
 #[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+fn take(device: &ID3D12Device, kind: Kind, source: crate::hostmem::Pool, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let mut pool = lock_pool(kind as usize);
+    let mut waited = false;
+    let leader = loop {
         let fullest = pool
             .heaps
             .iter()
             .enumerate()
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
+                if h.free_bytes < len {
+                    return None;
+                }
                 let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
                 Some((h.free_bytes, i, at, n))
             })
@@ -178,12 +257,49 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+            let heap = h.heap.clone();
+            if waited && crate::cardzones::stage_times() {
+                pool.demand.get_or_insert_default().reused += 1;
+            }
+            return Some((heap, i, at));
         }
         if pool.refused {
             return None;
         }
-    }
+        if kind == Kind::Card || !COALESCE.load(Ordering::Relaxed) {
+            break false;
+        }
+        let action = pool.miss(waited);
+        if crate::cardzones::stage_times() {
+            let demand = pool.demand.get_or_insert_default();
+            if len > demand.peak {
+                demand.peak = len;
+                demand.source = Some(source);
+                demand.frame = crate::frame::current();
+            }
+            match action {
+                Miss::Create => demand.starts += 1,
+                Miss::Commit => {
+                    demand.fallback += 1;
+                    demand.fallback_bytes += len;
+                }
+                Miss::Retry => {}
+            }
+        }
+        match action {
+            Miss::Create => break true,
+            Miss::Commit => return None,
+            Miss::Retry => {
+                let t = Instant::now();
+                (pool, _) = READY[kind as usize].wait_timeout(pool, RETRY).unwrap_or_else(|e| e.into_inner());
+                if crate::cardzones::stage_times() {
+                    pool.demand.get_or_insert_default().wait_us += t.elapsed().as_micros() as u64;
+                }
+                waited = true;
+            }
+        }
+    };
+    drop(pool);
     let capacity = heap_size(kind, crate::host::waits::compact_heaps());
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: capacity,
@@ -202,18 +318,23 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
-    let start = (kind != Kind::Card && crate::cardzones::stage_times()).then(std::time::Instant::now);
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    if let Some(start) = start {
-        let bytes = if made.is_ok() && heap.is_some() { capacity } else { 0 };
-        crate::host::waits::pc_heap_call(start, bytes, capacity == SMALL_HEAP);
-    }
+    let made = if kind != Kind::Card && crate::cardzones::stage_times() {
+        crate::host::waits::pc_heap_call(capacity, capacity == SMALL_HEAP, || {
+            // SAFETY: plain creation, with no pool lock held.
+            let result = unsafe { device.CreateHeap(&desc, &mut heap) };
+            let success = result.is_ok() && heap.is_some();
+            (result, success)
+        })
+    } else {
+        // SAFETY: plain creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }
+    };
     let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = lock_pool(kind as usize);
+        pool.finish(kind, leader);
         if !pool.refused {
             pool.refused = true;
+            drop(pool);
             tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
         }
         return None;
@@ -231,8 +352,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         free.insert(len, capacity - len);
     }
     let made = Heap { heap: heap.clone(), capacity, free, free_bytes: capacity - len };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let mut pool = lock_pool(kind as usize);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -243,6 +363,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
+    pool.finish(kind, leader);
     Some((heap, number, 0))
 }
 
@@ -257,8 +378,7 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     let released = {
-        let mut pools = pools();
-        let pool = &mut pools[kind];
+        let mut pool = lock_pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free_bytes += len;
         if let Some((&before, &n)) = h.free.range(..at).next_back()
@@ -273,6 +393,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
+        if pool.creating {
+            READY[kind].notify_one();
+        }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
@@ -368,7 +491,7 @@ pub(crate) fn buffer(
     if len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = take(device, kind, pool, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -471,7 +594,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = take(device, kind, pool, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
 }
@@ -479,7 +602,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
+    let heaps = (0..POOLS.len()).map(|i| lock_pool(i).heaps.iter().flatten().count() as u64).sum();
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),

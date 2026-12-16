@@ -53,3 +53,40 @@ Start with the same Series profile and warm cache. A pipeline encountered during
 6. `signature_direct_hits` counts lighting labels resolved without a full hash lookup. Compare it with `lighting_spans` and verify that `accounted_ticks` still equals `lighting_ticks`. This optimization reduces CPU profiling work. The shaders and marker budget are unchanged.
 
 The unit-W geometry shader is checked against its pinned BLAKE3 digest in both locations. A missing or mismatched primary file triggers a second lookup in `bin/radeon`. Check for `verified unit-W GS` and then `unit-W GS active`. A generic shader remains available if neither copy verifies or the driver refuses the specialization. The packaging script checks SHA-256 separately and never overwrites an existing conflicting file.
+
+## Reading the v16 reports
+
+Use the [route comparison tool](../../tools/frame-report/routes.md) for two runs with the same graphics settings and cache conditions. Keep the first visit to an area separate from the return trip.
+
+1. Subtract `ge_100ms` from `ge_50ms` for the total number of rendered intervals from 50 ms up to but excluding 100 ms. `Slow frame summary` counts those observed by the recorder and gives their cumulative duration. `Slow frame sample` keeps up to four of the longest per collection. A sample can also appear in the context of a longer hitch with the same sequence number. Never add those rows to the totals. A busy recorder may miss samples.
+2. Both Windows profiles set `LARP_LOG_PSO` to the 32-digit key of a mesh pipeline that took 1.9 seconds to compile in v15. On native Radeon, look for `PSO replay` with `created=true`, `load_attempts=1` and `compile_attempts=0` to verify reuse of the driver blob. Check `PSO first request` for `ready=true` when the game needs it. A skipped warm job alone does not establish reuse. Previously drawn mesh pipelines can start ahead of speculative graphics jobs. A long mesh wait can request an earlier asynchronous save. New recipes still require a first encounter.
+3. `Mip recording peak` identifies the slowest observed mip command batch taking at least 1 ms in the collection. `resolve_us` includes creating resources or waiting for concurrent creation. Check it against `record_us`, cold lookups, texture count and copy counts. A busy sampler can skip an observation. Do not treat the worst batch as the whole frame.
+4. `pc_heap_create_us` sums completed driver calls on all threads. `presenter_heap_us` covers calls on the thread sampling both ends of this interval and is omitted when those samples cannot be matched. `heap_overlap_starts` counts system heap calls starting while another is active. The counters cover different events. A call crossing a sample boundary can contribute to different intervals. Heap tables now have one lock per memory kind. No allocator lock is held during driver creation.
+5. In `GPU lighting timings`, `night_compute_ms_per_present` tracks `CS_IrradianceCache_Shade` (`a53a7977fe762268`) in every scene. Compare it with `pair_ms_per_present` for the unit-W tiled lighting pair and with the span counts. Both are measured before the top-128 display cutoff. Marker overflow remains separate. These measurements add no GPU timestamps or changes to shader code.
+
+## Native 1440p measurements in v17
+
+Launch either profile with FSR Native, frame generation off and the default
+frame generator. Use the same profile for both runs. Before relaunching, save
+play.log and gpu-timings.log. The launcher appends play.log.err to play.log
+after exit and removes the separate file only after copying it successfully.
+Keep the separate file too if the session or merge was interrupted.
+
+- Compare the three bands in Frame dependency totals with
+  [route_report.py --no-fg](../../tools/frame-report/routes.md). Presenter
+  dependencies uses the same sequence numbers as the slow and hitch samples.
+  A completed graphics fence on the relay thread does not establish that the
+  presenter waited for it. Times can overlap, including capacity within settle.
+- Host system heap demand reports attempts to share newly created system
+  heaps, reuse after waiting and fallback allocation requests. A 2 ms retry
+  timeout does not bound scheduling or driver time.
+- In Mip recording peak, create_us measures local creation and producer_us
+  measures lookups resolved by another producer, including races. Hitch
+  textures splits retirement into publish, release and descriptor mirrors.
+- Check anticipated_kept and anticipated_ready_on_first_draw in pipelines:
+  live waits. Counts are cumulative. A direct reload of at least 25 ms can
+  suggest two variants sharing the pixel shader. Speculative queue time may
+  be absent. Added retention is capped at 128 reservations and requires
+  16 GiB commit headroom and 4 GiB available physical memory at admission.
+- Verify lighting_ticks against accounted_ticks. More direct label hits
+  reduce CPU accounting work without changing shader math or GPU markers.

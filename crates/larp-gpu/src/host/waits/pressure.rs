@@ -1,8 +1,9 @@
 //! Sample Windows memory on the feeder, never from a title presentation.
 //! PageFaultCount includes both soft and hard faults for the whole process.
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ENTER: u64 = 1 << 30;
 const LEAVE: u64 = 2 << 30;
@@ -34,6 +35,7 @@ pub(crate) fn compact_heaps() -> bool {
 pub(crate) fn sample_memory(margin: u64, limit: u64, native_amd: bool) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    crate::heaps::sample_demand(native_amd);
     let before = compact_heaps();
     let compact = next_mode(native_amd, before, margin);
     if compact != before {
@@ -79,12 +81,40 @@ pub(super) fn last() -> Option<Sample> {
     LAST.try_lock().ok().and_then(|sample| *sample)
 }
 
-pub(crate) fn pc_heap_call(start: Instant, bytes: u64, compact: bool) {
-    super::HEAP_CREATE.elapsed(start.elapsed());
+static IN_DRIVER: AtomicU64 = AtomicU64::new(0);
+static OVERLAPS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static LOCAL: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static PREVIOUS: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+pub(super) fn overlaps() -> u64 {
+    OVERLAPS.load(Relaxed)
+}
+
+// Only charge the calling thread if it sampled both ends of this interval.
+pub(super) fn presenter_heap_us(now: Instant, elapsed: Duration) -> Option<u64> {
+    let local = LOCAL.take();
+    let prev = PREVIOUS.replace(Some(now))?;
+    (now.checked_duration_since(prev) == Some(elapsed)).then_some(local.as_micros() as u64)
+}
+
+pub(crate) fn pc_heap_call<T>(capacity: u64, compact: bool, create: impl FnOnce() -> (T, bool)) -> T {
+    if IN_DRIVER.fetch_add(1, Relaxed) > 0 {
+        OVERLAPS.fetch_add(1, Relaxed);
+    }
+    let start = Instant::now();
+    let (result, success) = create();
+    let duration = start.elapsed();
+    IN_DRIVER.fetch_sub(1, Relaxed);
+    LOCAL.set(LOCAL.get().saturating_add(duration));
+    super::HEAP_CREATE.elapsed(duration);
+    let bytes = if success { capacity } else { 0 };
     CREATED.fetch_add(bytes, Relaxed);
     if compact && bytes != 0 {
         COMPACT_COUNT.fetch_add(1, Relaxed);
     }
+    result
 }
 
 pub(super) fn heap_bytes() -> u64 {
@@ -100,6 +130,19 @@ pub(super) fn take() -> [u64; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presenter_only_counts_same_thread_consecutive_samples() {
+        let t = Instant::now();
+        let step = Duration::from_millis(55);
+        PREVIOUS.set(None);
+        assert_eq!(presenter_heap_us(t, Duration::ZERO), None);
+        LOCAL.set(Duration::from_millis(8));
+        assert_eq!(presenter_heap_us(t + step, step), Some(8_000));
+        LOCAL.set(Duration::from_millis(3));
+        assert_eq!(presenter_heap_us(t + step * 3, step), None);
+        assert_eq!(presenter_heap_us(t + step * 4, step), Some(0));
+    }
 
     #[test]
     fn compact_mode_has_hysteresis_and_leaves_other_adapters_alone() {

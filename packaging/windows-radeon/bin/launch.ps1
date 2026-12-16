@@ -13,16 +13,16 @@ $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
 
 $gameFile = Join-Path $here 'game-dir.txt'
-if (-not (Test-Path $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }
-$gameDir = (Get-Content $gameFile -TotalCount 1).Trim()
+if (-not (Test-Path -LiteralPath $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }
+$gameDir = (Get-Content -LiteralPath $gameFile -TotalCount 1).Trim()
 $title = Join-Path $gameDir 'game_scarlett_master.exe'
-if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd again" }
+if (-not (Test-Path -LiteralPath $title)) { throw "no game at ${title}: run configure.cmd again" }
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
 $opt = @{ frame_rate = '60'; stream_budget = 'default'; fsr_fg_version = 'default'; display_monitor = 'default' }
-if (Test-Path $ini) {
-    foreach ($line in Get-Content $ini) {
+if (Test-Path -LiteralPath $ini) {
+    foreach ($line in Get-Content -LiteralPath $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
         if (-not $t) { continue }
         $k, $v = $t -split '=', 2 | ForEach-Object { $_.Trim().ToLowerInvariant() }
@@ -54,6 +54,8 @@ $env:LARP_DATA_DIR = Join-Path $here 'data'
 $env:LARP_GPU_STAGE_TIMES = '1'
 $env:LARP_GPU_PASS_TIMES = '1'
 $env:LARP_GPU_LIGHTING_TIMES = '1'
+# Track the mesh pipeline that took 1.9 s to compile during the v15 route.
+$env:LARP_LOG_PSO = 'fe4feb9d7999ef08c25a631d785d5858'
 $env:LARP_FRAME_RATE = $opt['frame_rate']
 if ($opt['display_monitor'] -ne 'default') { $env:LARP_DISPLAY_MONITOR = [string]$displayMonitor }
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
@@ -75,7 +77,7 @@ if ($Dred) {
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
 $log = Join-Path $logs 'play.log'
 $env:LARP_GPU_REPORT_PATH = Join-Path $logs 'gpu-timings.log'
-Set-Location $here
+Set-Location -LiteralPath $here
 $args_ = @('run', "`"$title`"", '--execute')
 if ($SeriesS) { $args_ += @('--console', 'series-s') } else { $args_ += @('--console', 'series-x') }
 if ($opt['stream_budget'] -ne 'default') { $args_ += @('--stream-budget', $opt['stream_budget']) }
@@ -91,7 +93,19 @@ $p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -N
     -RedirectStandardOutput $log -RedirectStandardError "$log.err"
 $null = $p.Handle
 $p.WaitForExit()
-Get-Content "$log.err" | Add-Content $log
-Remove-Item -LiteralPath "$log.err"
+# Preserve raw UTF-8 bytes even on Windows PowerShell. Keep stderr if copying fails.
+try {
+    $stderrFile = [IO.File]::OpenRead("$log.err")
+    try {
+        $combined = [IO.File]::Open($log, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+        try {
+            if ($combined.Length -and $stderrFile.Length) { $combined.WriteByte(10) }
+            $stderrFile.CopyTo($combined)
+        } finally { $combined.Dispose() }
+    } finally { $stderrFile.Dispose() }
+    Remove-Item -LiteralPath "$log.err" -ErrorAction Stop
+} catch {
+    Write-Warning "Log merge incomplete. Keep both play.log and play.log.err if present. $_"
+}
 Write-Host "exit $($p.ExitCode)"
 exit $p.ExitCode

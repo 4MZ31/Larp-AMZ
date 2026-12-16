@@ -107,6 +107,13 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .as_ref()
 }
 
+/// Allocation actually used by the successful CreatePlacedResource call.
+/// The shim resets both values on fallback from a refused 4 KiB placement.
+pub(crate) struct Placement {
+    pub bytes: u64,
+    pub small: bool,
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -116,7 +123,7 @@ pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, Placement)> {
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
@@ -159,7 +166,7 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, Placement { bytes, small: how & 4 != 0 }))
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken

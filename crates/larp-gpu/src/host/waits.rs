@@ -45,6 +45,11 @@ impl Counter {
     pub(super) fn elapsed(&self, elapsed: Duration) {
         if crate::cardzones::stage_times() {
             self.record(crate::frame::current(), elapsed);
+            if std::ptr::eq(self, &SYNC_FENCE) {
+                hitches::local(|t| t.fence += elapsed);
+            } else if std::ptr::eq(self, &LOCK) || std::ptr::eq(self, &SETTLE_LOCK) {
+                hitches::local(|t| t.locks += elapsed);
+            }
         }
     }
 
@@ -105,6 +110,9 @@ counters! {
     DRAIN_RECORD: "Drain", "record";
     DRAIN_SUBMIT: "Drain", "submit";
     DRAIN_RETIRE: "Drain", "retire";
+    DRAIN_PUBLISH: "DrainRetire", "publish";
+    DRAIN_RELEASE: "DrainRetire", "release";
+    DRAIN_MIRRORS: "DrainRetire", "mirrors";
     HEAP_CREATE: "Allocation", "create_pc_heap";
     TEX_TAKE: "Texture", "take";
     TEX_DRAIN: "Texture", "drain";
@@ -126,6 +134,9 @@ counters! {
 pub(crate) fn event_wait(origin: bool, elapsed: Duration) {
     let counter = if origin { &ORIGIN_WAIT } else { &OTHER_WAIT };
     counter.elapsed(elapsed);
+    if crate::cardzones::stage_times() {
+        hitches::local(|t| t.pacing += elapsed);
+    }
 }
 
 pub(crate) fn xell_sleep(elapsed: Duration) {
@@ -155,6 +166,14 @@ pub(super) fn settle(why: usize, elapsed: Duration) {
         _ => return,
     };
     counter.elapsed(elapsed);
+    if crate::cardzones::stage_times() {
+        hitches::local(|t| {
+            t.settle += elapsed;
+            if why == super::WHY_MOST {
+                t.capacity += elapsed;
+            }
+        });
+    }
 }
 
 /// A few checkpoints per submission, never per draw. Charge only time
@@ -185,7 +204,9 @@ impl Preparation {
     pub(super) fn finish(&mut self, stage: &Counter, settled: Duration, end: Instant) {
         if self.enabled {
             let span = end.duration_since(self.start);
-            stage.record(self.frame, span.saturating_sub(settled.saturating_sub(self.excluded)));
+            let work = span.saturating_sub(settled.saturating_sub(self.excluded));
+            stage.record(self.frame, work);
+            hitches::local(|t| t.prepare += work);
             self.start = end;
             self.excluded = settled;
         }

@@ -384,7 +384,7 @@ fn lighting_mark(list: &HostList, scope: &'static str, pipeline: &crate::pipelin
             if count > LIGHTING_DETAIL_LIMIT {
                 MarkName::Text(Cow::Borrowed(LIGHTING_OVERFLOW))
             } else {
-                lighting_name(pipeline)
+                lighting_name(lighting_label(pipeline), false)
             }
         });
     } else if count <= LIGHTING_DETAIL_LIMIT
@@ -392,41 +392,52 @@ fn lighting_mark(list: &HostList, scope: &'static str, pipeline: &crate::pipelin
         && zones.lighting_pipeline.load(Ordering::Relaxed) != pso
     {
         zones.lighting_pipeline.store(pso, Ordering::Relaxed);
-        let mut name = lighting_name(pipeline);
+        let label = lighting_label(pipeline);
         let mut m = zones.marks();
         // Different PSOs can bind exactly the same title shaders. An
         // intermediate timestamp would split one row into adjacent pieces.
-        if same_lighting(m.marks.last(), &name) {
+        if same_lighting(m.marks.last(), label) {
             m.merged_lighting += 1;
             return;
         }
         zones.lighting_marks.store(count + 1, Ordering::Relaxed);
-        if count == LIGHTING_DETAIL_LIMIT {
-            name = match name {
-                MarkName::Lighting(first) => MarkName::LightingTail(first),
-                _ => MarkName::Text(Cow::Borrowed(LIGHTING_OVERFLOW)),
-            };
-        }
+        // Only a new timestamp needs its own reference to the PSO label.
+        let name = lighting_name(label, count == LIGHTING_DETAIL_LIMIT);
         record_mark(&list.list, zones, &mut m, Some(scope), name);
     }
 }
 
-fn same_lighting(previous: Option<&Mark>, next: &MarkName) -> bool {
+fn lighting_name(label: Option<&std::sync::Arc<str>>, tail: bool) -> MarkName {
+    match (label, tail) {
+        (Some(first), true) => MarkName::LightingTail(first.clone()),
+        (Some(name), false) => MarkName::Lighting(name.clone()),
+        (None, true) => MarkName::Text(Cow::Borrowed(LIGHTING_OVERFLOW)),
+        (None, false) => MarkName::Text(Cow::Borrowed("lighting unlabelled")),
+    }
+}
+
+fn same_lighting(previous: Option<&Mark>, next: Option<&std::sync::Arc<str>>) -> bool {
     matches!((previous, next),
-        (Some(Mark { scope: Some(LIGHTING_PHASE), name: MarkName::Lighting(a) }), MarkName::Lighting(b))
-            if a == b)
+        (Some(Mark { scope: Some(LIGHTING_PHASE), name: MarkName::Lighting(a) }), Some(b))
+            if std::sync::Arc::ptr_eq(a, b) || a == b)
 }
 
 #[test]
 fn lighting_merges_only_adjacent_identical_signatures() {
-    let name = || MarkName::Lighting("lighting draw a".into());
-    let mut previous = Mark { scope: Some(LIGHTING_PHASE), name: name() };
-    assert!(same_lighting(Some(&previous), &name()));
-    assert!(!same_lighting(Some(&previous), &MarkName::Lighting("lighting dispatch a".into())));
-    assert!(!same_lighting(Some(&previous), &MarkName::Text(Cow::Borrowed(LIGHTING_OVERFLOW))));
+    let draw = "lighting draw a".into();
+    let mut previous = Mark { scope: Some(LIGHTING_PHASE), name: lighting_name(Some(&draw), false) };
+    assert!(same_lighting(Some(&previous), Some(&draw)));
+    assert!(same_lighting(Some(&previous), Some(&"lighting draw a".into())));
+    assert!(!same_lighting(Some(&previous), Some(&"lighting dispatch a".into())));
+    assert!(!same_lighting(Some(&previous), None));
     previous.scope = None;
-    assert!(!same_lighting(Some(&previous), &name()));
-    assert!(!same_lighting(None, &name()));
+    assert!(!same_lighting(Some(&previous), Some(&draw)));
+    assert!(!same_lighting(None, Some(&draw)));
+    let tail = Mark { scope: Some(LIGHTING_PHASE), name: lighting_name(Some(&draw), true) };
+    assert_eq!(tail.name.as_str(), LIGHTING_OVERFLOW);
+    assert!(!same_lighting(Some(&tail), Some(&draw)));
+    assert_eq!(lighting_name(None, true).as_str(), LIGHTING_OVERFLOW);
+    assert_eq!(lighting_name(None, false).as_str(), "lighting unlabelled");
 }
 
 fn detail_key(what: u64, scope: Option<&'static str>) -> u64 {
@@ -1272,13 +1283,13 @@ const DRAWS: &str = "draws: ";
 
 /// Group by the title shaders that produced the active host PSO. A PSO
 /// address is only used to suppress consecutive binds, never as a row label.
-fn lighting_name(p: &crate::pipeline::host::HostPipeline) -> MarkName {
+fn lighting_label(p: &crate::pipeline::host::HostPipeline) -> Option<&std::sync::Arc<str>> {
     // The immutable stages were already validated when this label was built.
     if let Some(label) = p.lighting_name.get() {
-        return MarkName::Lighting(label.clone());
+        return Some(label);
     }
     if p.stages.is_empty() || p.stages.iter().any(|s| s.shader.hash.is_empty()) {
-        return MarkName::Text(Cow::Borrowed("lighting unlabelled"));
+        return None;
     }
     let label = p.lighting_name.get_or_init(|| {
         use std::fmt::Write;
@@ -1291,7 +1302,7 @@ fn lighting_name(p: &crate::pipeline::host::HostPipeline) -> MarkName {
         }
         label.into()
     });
-    MarkName::Lighting(label.clone())
+    Some(label)
 }
 
 /// What a pipeline's work goes under: its programs, each by [`program`]

@@ -503,6 +503,40 @@ pub(crate) enum Maker {
     Slot = 2,
 }
 
+// The same device already answered GetResourceAllocationInfo for the
+// descriptor used by the allocator. Keep the original query if GetDesc
+// differs, except for a normalized default alignment on a single sample.
+fn placement_bytes(
+    mut asked: D3D12_RESOURCE_DESC,
+    made: D3D12_RESOURCE_DESC,
+    placement: crate::texheap::Placement,
+) -> Option<u64> {
+    if placement.small {
+        asked.Alignment = 4096;
+    } else if asked.Alignment == 0 && asked.SampleDesc.Count == 1 && made.Alignment == 65536 {
+        asked.Alignment = made.Alignment;
+    }
+    (asked == made && !matches!(placement.bytes, 0 | u64::MAX)).then_some(placement.bytes)
+}
+
+#[test]
+fn placement_bytes_follow_the_successful_alignment_and_full_description() {
+    use crate::texheap::Placement;
+    let mut asked = D3D12_RESOURCE_DESC::default();
+    asked.SampleDesc.Count = 1;
+    let small = D3D12_RESOURCE_DESC { Alignment: 4096, ..asked };
+    let default = D3D12_RESOURCE_DESC { Alignment: 65536, ..asked };
+    let placed = || Placement { bytes: 8192, small: true };
+    let fallback = || Placement { bytes: 65536, small: false };
+    assert_eq!(placement_bytes(asked, small, placed()), Some(8192));
+    assert_eq!(placement_bytes(asked, default, fallback()), Some(65536));
+    assert_eq!(placement_bytes(asked, asked, fallback()), Some(65536));
+    assert_eq!(placement_bytes(asked, default, placed()), None);
+    assert_eq!(placement_bytes(asked, small, fallback()), None);
+    assert_eq!(placement_bytes(asked, D3D12_RESOURCE_DESC { Width: 32, ..small }, placed()), None);
+    assert_eq!(placement_bytes(asked, small, Placement { bytes: u64::MAX, ..placed() }), None);
+}
+
 impl Hosted {
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
@@ -572,19 +606,34 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
+        self.texture_request(by).0
+    }
+
+    /// The flag tells the caller whether its closure ran, including a failed
+    /// allocation. A competing caller observes the result of that same attempt.
+    pub(crate) fn texture_request(&self, by: Maker) -> (Option<&ID3D12Resource>, bool) {
+        let mut creator = false;
+        let result = self.made
             .get_or_init(|| {
+                creator = true;
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some((texture, placement)) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
                 // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+                let made = unsafe { texture.GetDesc() };
+                static NATIVE_AMD: OnceLock<bool> = OnceLock::new();
+                let known = if *NATIVE_AMD.get_or_init(|| !crate::host::on_wine() && host.is_amd()) {
+                    placement_bytes(self.desc, made, placement)
+                } else {
+                    None
                 };
+                // SAFETY: the live device created this texture with this description.
+                let bytes = known.unwrap_or_else(|| unsafe {
+                    host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes
+                });
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
                 let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
@@ -608,7 +657,8 @@ impl Hosted {
                 Some((texture, bytes))
             })
             .as_ref()
-            .map(|(texture, _)| texture)
+            .map(|(texture, _)| texture);
+        (result, creator)
     }
 
     /// The texture if it was made.
@@ -3592,8 +3642,8 @@ unsafe impl Send for Upload {}
 impl Upload {
     /// The upload memory it copies from, to hold until its submission
     /// finished.
-    pub(crate) fn buffer(&self) -> Option<&ID3D12Resource> {
-        self.from.as_ref().map(|(buffer, _, _)| buffer)
+    pub(crate) fn into_buffer(self) -> Option<ID3D12Resource> {
+        self.from.map(|(buffer, _, _)| buffer)
     }
 
     /// The upload buffer, and per subresource of the host texture the

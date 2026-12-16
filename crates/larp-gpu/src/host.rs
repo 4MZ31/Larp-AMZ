@@ -7859,12 +7859,17 @@ impl Host {
             keep_small(number, (lease, list), Vec::new());
             self.card_sent(crate::queues::GRAPHICS);
         }
-        // Until this submission has finished (it is counted started).
-        transfers::retire_uploads(drained.uploads.iter().filter_map(|u| u.buffer()));
-        drop(drained.uploads);
+        // Keep the original retire total. Without uploads its first part
+        // covers only the unbind loop; otherwise it includes card_sent.
+        let mut detail = timer.split();
+        detail.mark(&waits::DRAIN_PUBLISH);
+        // Transfer the existing COM holds until this submission has finished.
+        transfers::retire_uploads(drained.uploads.into_iter().filter_map(|u| u.into_buffer()));
+        detail.mark(&waits::DRAIN_RELEASE);
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        detail.mark(&waits::DRAIN_MIRRORS);
         timer.mark(&waits::DRAIN_RETIRE);
     }
 
@@ -7904,13 +7909,14 @@ impl Host {
         fn find<'a>(
             seen: &mut Vec<Seen<'a>>,
             index: &mut FastMap<usize, usize>,
+            batch: &mut transfers::MipBatch,
             hosted: &'a Hosted,
         ) -> Option<usize> {
             transfers::texture_index(
                 seen, index, std::ptr::from_ref(hosted) as usize,
                 |s| std::ptr::from_ref(s.hosted) as usize,
                 || {
-                    let texture = hosted.texture(crate::texevents::Maker::Drain)?;
+                    let texture = batch.resolve(hosted)?;
                     let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
                     Some(Seen { hosted, texture, state })
                 },
@@ -7930,9 +7936,14 @@ impl Host {
         let mut uploaded = 0;
         let mut copied = 0;
         timer.mark(&waits::MIPS_QUEUE);
-        let mut seen: Vec<Seen<'_>> = Vec::new();
+        // A change commonly has an upload or a copy and a Shows. Reserve
+        // once for bursts, without retaining unbounded storage between lists.
+        let reserve = if ops.len() >= 32 { (ops.len() / 2).min(4096) } else { 0 };
+        let mut seen: Vec<Seen<'_>> = Vec::with_capacity(reserve);
         let mut index = FastMap::default();
-        let mut shows = Vec::new();
+        index.reserve(reserve);
+        let mut shows = Vec::with_capacity(reserve);
+        let mut batch = transfers::MipBatch::default();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -7942,7 +7953,7 @@ impl Host {
                 for op in &ops {
                     match op {
                         Op::Upload { into, buffer, copies } => {
-                            let Some(i) = find(&mut seen, &mut index, into) else { continue };
+                            let Some(i) = find(&mut seen, &mut index, &mut batch, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&barriers);
@@ -7964,9 +7975,10 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) =
-                                (find(&mut seen, &mut index, from), find(&mut seen, &mut index, into))
-                            else {
+                            let (Some(f), Some(i)) = (
+                                find(&mut seen, &mut index, &mut batch, from),
+                                find(&mut seen, &mut index, &mut batch, into),
+                            ) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
@@ -7991,7 +8003,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, &mut index, hosted);
+                            let _ = find(&mut seen, &mut index, &mut batch, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -8005,7 +8017,7 @@ impl Host {
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
-                timer.mark(&waits::MIPS_RECORD);
+                batch.finish(&mut timer, ops.len(), seen.len(), uploaded, copied);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -8034,14 +8046,14 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
-        // Until this submission has finished (it is counted started).
-        transfers::retire_uploads(ops.iter().filter_map(|op| match op {
+        drop(index);
+        drop(seen);
+        // Move each upload hold out of the recorded ops. The Shows still
+        // have their own holds through the remakes below.
+        transfers::retire_uploads(ops.into_iter().filter_map(|op| match op {
             Op::Upload { buffer, .. } => Some(buffer),
             _ => None,
         }));
-        drop(index);
-        drop(seen);
-        drop(ops);
         timer.mark(&waits::MIPS_RETIRE);
         let mut slots = Vec::new();
         for (handle, _) in shows {

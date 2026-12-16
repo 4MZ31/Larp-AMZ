@@ -8,11 +8,32 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LIMIT_US: u64 = 100_000;
+const SLOW_US: u64 = 50_000;
+const SLOW_ROWS: usize = 4;
 const BEFORE: usize = 4;
 const AFTER: usize = 3;
 const BUDGET: usize = 64;
 
+// These spans can nest. Fence and lock calls may be inside prepare or settle.
+// Sample on the presenting thread only, independently of relay completions.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Local {
+    pub(super) prepare: Duration,
+    pub(super) settle: Duration,
+    pub(super) capacity: Duration,
+    pub(super) locks: Duration,
+    pub(super) fence: Duration,
+    pub(super) pacing: Duration,
+}
+
+pub(super) fn local(update: impl FnOnce(&mut Local)) {
+    let mut t = TIMES.get();
+    update(&mut t);
+    TIMES.set(t);
+}
+
 thread_local! {
+    static TIMES: Cell<Local> = Cell::new(Local::default());
     static ENTRY: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
@@ -49,6 +70,7 @@ track! {
     mip_submit: MIPS_SUBMIT, mip_retire: MIPS_RETIRE, mip_slots: MIPS_SLOTS,
     drain_prepare: DRAIN_PREPARE, drain_record: DRAIN_RECORD,
     drain_submit: DRAIN_SUBMIT, drain_retire: DRAIN_RETIRE, heap_create: HEAP_CREATE,
+    publish: DRAIN_PUBLISH, release: DRAIN_RELEASE, mirrors: DRAIN_MIRRORS,
     watch: WATCH, flush: FLUSH, snapshots: SNAPSHOTS, card: CARD, sync: SYNC,
     value: VALUE, stale: STALE, run: RUN, fence: FENCE, settle_lock: SETTLE_LOCK,
     synchronous: SYNC_SUBMIT, sync_fence: SYNC_FENCE,
@@ -70,19 +92,95 @@ struct Row {
     volume: [u64; 3],
     allocations: [u64; 4],
     heap_bytes: u64,
+    local_heap_us: Option<u64>,
+    presenter: Option<Local>,
+    concurrent_calls: u64,
     pressure: Option<pressure::Sample>,
     work: Work,
     trigger_unix_us: Option<u64>,
 }
 
+// Store totals, including ordinary intervals that never reach a slow sample.
+// Only the report worker formats them. No GPU queries or per-frame allocation.
+#[derive(Default)]
+struct Band {
+    samples: u64,
+    elapsed: u64,
+    paired: u64,
+    inside: u64,
+    before: u64,
+    local: Local,
+    relay: u64,
+    uploads: u64,
+    allocations: u64,
+    draws: u64,
+    dispatches: u64,
+}
+
+impl Band {
+    fn add(&mut self, r: &Row) {
+        self.samples += 1;
+        self.elapsed += r.interval;
+        self.relay += r.work.graphics;
+        self.uploads += r.work.uploads;
+        self.allocations += r.allocations[3] / 1000;
+        self.draws += r.draws;
+        self.dispatches += r.dispatches;
+        if let (Some(t), Some(inside)) = (r.presenter, r.inside) {
+            self.paired += 1;
+            self.inside += inside;
+            self.before += r.interval.saturating_sub(inside);
+            self.local.prepare += t.prepare;
+            self.local.settle += t.settle;
+            self.local.capacity += t.capacity;
+            self.local.locks += t.locks;
+            self.local.fence += t.fence;
+            self.local.pacing += t.pacing;
+        }
+    }
+
+    fn report(&self, window: u64, band: &'static str) {
+        if self.samples == 0 { return; }
+        let t = self.local;
+        tracing::info!(
+            window, band, samples = self.samples, total_us = self.elapsed, paired = self.paired,
+            inside_us = self.inside, before_us = self.before, prepare_us = t.prepare.as_micros() as u64,
+            settle_us = t.settle.as_micros() as u64, capacity_us = t.capacity.as_micros() as u64,
+            locks_us = t.locks.as_micros() as u64, sync_fence_us = t.fence.as_micros() as u64,
+            pacing_us = t.pacing.as_micros() as u64, relay_graphics_us = self.relay,
+            all_uploads_us = self.uploads, all_allocation_us = self.allocations,
+            draws = self.draws, dispatches = self.dispatches, "Frame dependency totals"
+        );
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Trace {
+    bands: [Band; 3],
     rows: Vec<Row>,
+    slow: Vec<Row>,
+    slow_count: usize,
+    slow_us: u64,
     dropped: usize,
     triggers: usize,
 }
 
 impl Trace {
+    // Independent of the context ring: bursts never displace a >=100 ms
+    // incident. Only the four longest samples survive, earliest wins ties.
+    fn sample_slow(&mut self, row: Row) {
+        self.slow_count += 1;
+        self.slow_us += row.interval;
+        if self.slow.len() < SLOW_ROWS {
+            self.slow.push(row);
+        } else if let Some(shortest) = self.slow.iter_mut()
+            .min_by_key(|r| (r.interval, std::cmp::Reverse(r.seq)))
+            && row.interval > shortest.interval
+        {
+            *shortest = row;
+        }
+    }
+
     fn push(&mut self, row: Row) {
         if self.rows.len() < BUDGET {
             self.rows.push(row);
@@ -92,6 +190,42 @@ impl Trace {
     }
 
     pub(super) fn report(&self, window: u64) {
+        for (band, name) in self.bands.iter().zip(["lt50", "50to100", "ge100"]) {
+            band.report(window, name);
+        }
+        for r in self.slow.iter().chain(self.rows.iter().filter(|r| r.interval >= LIMIT_US)) {
+            if let Some(t) = r.presenter {
+                tracing::info!(
+                    window, seq = r.seq, frame = r.frame, interval_us = r.interval,
+                    prepare_us = t.prepare.as_micros() as u64, settle_us = t.settle.as_micros() as u64,
+                    capacity_us = t.capacity.as_micros() as u64, locks_us = t.locks.as_micros() as u64,
+                    sync_fence_us = t.fence.as_micros() as u64, pacing_us = t.pacing.as_micros() as u64,
+                    "Presenter dependencies"
+                );
+            }
+        }
+        if self.slow_count != 0 {
+            tracing::info!(
+                window, min_us = SLOW_US, end_exclusive_us = LIMIT_US, samples = self.slow_count,
+                total_us = self.slow_us, retained = self.slow.len(), "Slow frame summary"
+            );
+            for r in &self.slow {
+                let w = r.work;
+                tracing::info!(
+                    window, seq = r.seq, frame = r.frame, interval_us = r.interval,
+                    trigger_unix_us = r.trigger_unix_us, inside_present_us = r.inside,
+                    before_present_us = r.inside.map(|us| r.interval.saturating_sub(us)),
+                    draws = r.draws, dispatches = r.dispatches, xess_2x_us = w.xess,
+                    xess_other_us = w.other, xell_sleep_us = w.xell, capacity_us = w.capacity,
+                    graphics_fence_us = w.graphics, submit_lock_us = w.lock,
+                    uploads_us = w.uploads, texture_regions = r.volume[2], mips_us = w.mips,
+                    mip_record_us = w.mip_record, drain_us = w.drain, allocation_us = r.allocations[3] / 1000,
+                    pc_heap_create_us = w.heap_create, presenter_heap_us = r.local_heap_us,
+                    heap_overlap_starts = r.concurrent_calls,
+                    commit_headroom_mib = r.pressure.map(|m| m.margin_mib), "Slow frame sample"
+                );
+            }
+        }
         if self.rows.is_empty() {
             return;
         }
@@ -127,10 +261,12 @@ impl Trace {
                 mip_submit_us = w.mip_submit, mip_retire_us = w.mip_retire,
                 mip_slots_us = w.mip_slots, drain_prepare_us = w.drain_prepare,
                 drain_record_us = w.drain_record, drain_submit_us = w.drain_submit,
-                drain_retire_us = w.drain_retire, allocation_calls = r.allocations[0],
+                drain_retire_us = w.drain_retire, drain_publish_us = w.publish,
+                drain_release_us = w.release, drain_mirrors_us = w.mirrors, allocation_calls = r.allocations[0],
                 requested_bytes = r.allocations[1], allocation_failures = r.allocations[2],
                 allocation_us = r.allocations[3] / 1000, pc_heap_create_us = w.heap_create,
-                pc_heap_bytes = r.heap_bytes, "Hitch textures"
+                pc_heap_bytes = r.heap_bytes, presenter_heap_us = r.local_heap_us,
+                heap_overlap_starts = r.concurrent_calls, "Hitch textures"
             );
             tracing::info!(
                 window, seq = r.seq, frame = r.frame, write_watch_us = w.watch,
@@ -154,6 +290,7 @@ struct History {
     volume: [u64; 3],
     allocations: [u64; 4],
     heap_bytes: u64,
+    overlaps: u64,
     draws: u64,
     dispatches: u64,
     seq: u64,
@@ -166,12 +303,19 @@ impl History {
     fn new() -> Self {
         Self {
             last: Work::default(), volume: [0; 3], allocations: [0; 4], heap_bytes: 0, draws: 0, dispatches: 0, seq: 0,
-            before: VecDeque::with_capacity(BEFORE), remaining: 0,
-            pending: Trace { rows: Vec::with_capacity(BUDGET), ..Trace::default() },
+            overlaps: 0, before: VecDeque::with_capacity(BEFORE), remaining: 0,
+            pending: Trace { rows: Vec::with_capacity(BUDGET), slow: Vec::with_capacity(SLOW_ROWS), ..Trace::default() },
         }
     }
 
-    fn observe(&mut self, row: Row) {
+    fn observe(&mut self, mut row: Row) {
+        let band = usize::from(row.interval >= SLOW_US) + usize::from(row.interval >= LIMIT_US);
+        self.pending.bands[band].add(&row);
+        if (SLOW_US..LIMIT_US).contains(&row.interval) {
+            self.pending.sample_slow(row);
+            // The original history reserves timestamps for >=100 ms triggers.
+            row.trigger_unix_us = None;
+        }
         if row.interval >= LIMIT_US {
             self.pending.triggers += 1;
             for older in self.before.drain(..) {
@@ -191,12 +335,12 @@ impl History {
     }
 
     fn take(&mut self) -> Trace {
-        if self.pending.rows.is_empty() {
-            return Trace::default();
+        if self.pending.rows.is_empty() && self.pending.slow.is_empty() {
+            return Trace { bands: std::mem::take(&mut self.pending.bands), ..Trace::default() };
         }
         // Keep both the lead-in and trailing countdown across report windows.
         std::mem::replace(&mut self.pending, Trace {
-            rows: Vec::with_capacity(BUDGET), ..Trace::default()
+            rows: Vec::with_capacity(BUDGET), slow: Vec::with_capacity(SLOW_ROWS), ..Trace::default()
         })
     }
 }
@@ -225,6 +369,12 @@ pub(crate) fn presented(now: Instant, elapsed: Duration) {
     let allocations = std::array::from_fn(|i| made[i].wrapping_sub(previous[i]));
     let bytes = pressure::heap_bytes();
     let heap_bytes = bytes.wrapping_sub(std::mem::replace(&mut h.heap_bytes, bytes));
+    let overlaps = pressure::overlaps();
+    let concurrent_calls = overlaps.wrapping_sub(std::mem::replace(&mut h.overlaps, overlaps));
+    // Reuse the heap meter's same-thread and consecutive-endpoint check.
+    let local_heap_us = pressure::presenter_heap_us(now, elapsed);
+    let local = TIMES.take();
+    let presenter = local_heap_us.map(|_| local);
     let draws = crate::draw::drawn();
     let dispatches = crate::draw::dispatched();
     let draws = draws.wrapping_sub(std::mem::replace(&mut h.draws, draws));
@@ -237,12 +387,12 @@ pub(crate) fn presented(now: Instant, elapsed: Duration) {
     }
     let seq = h.seq;
     let interval = elapsed.as_micros() as u64;
-    let trigger_unix_us = (interval >= LIMIT_US).then(|| {
+    let trigger_unix_us = (interval >= SLOW_US).then(|| {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64
     });
     h.observe(Row {
         seq, frame: crate::frame::current(), interval, inside, draws, dispatches,
-        work: delta, volume, trigger_unix_us, allocations, heap_bytes,
+        work: delta, presenter, volume, trigger_unix_us, allocations, heap_bytes, local_heap_us, concurrent_calls,
         pressure: pressure::last(),
     });
 }
@@ -254,6 +404,42 @@ pub(super) fn take() -> Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_intervals_survive_reports_and_context_does_not_double_count() {
+        let mut h = History::new();
+        let local = Local { settle: Duration::from_millis(8), ..Local::default() };
+        h.observe(Row { interval: 49_999, inside: Some(999), presenter: Some(local), ..Row::default() });
+        let normal = h.take();
+        assert_eq!((normal.bands[0].before, normal.bands[0].paired), (49_000, 1));
+        assert_eq!(normal.bands[0].local.settle, local.settle);
+        for interval in [50_000, 99_999, 100_000] {
+            h.observe(Row { interval, inside: Some(1), ..Row::default() });
+        }
+        let next = h.take();
+        assert_eq!(next.bands.each_ref().map(|b| b.samples), [0, 2, 1]);
+        assert_eq!(next.bands[1].paired, 0);
+        assert_eq!(next.bands[1].elapsed, 149_999);
+    }
+
+    #[test]
+    fn slow_samples_keep_longest_without_spending_hitch_budget() {
+        let mut h = History::new();
+        for (i, interval) in [49_999, 50_000, 55_000, 55_000, 70_000, 99_999, 90_000].into_iter().enumerate() {
+            h.observe(Row { seq: i as u64, interval, trigger_unix_us: Some(5), ..Row::default() });
+        }
+        let trace = h.take();
+        assert_eq!((trace.slow_count, trace.slow_us), (6, 419_999));
+        assert!(trace.slow.iter().all(|r| r.trigger_unix_us == Some(5)));
+        let mut kept = trace.slow.iter().map(|r| r.seq).collect::<Vec<_>>();
+        kept.sort_unstable();
+        assert_eq!(kept, [2, 4, 5, 6]);
+        assert!(trace.rows.is_empty());
+        h.observe(Row { seq: 7, interval: LIMIT_US, ..Row::default() });
+        let trace = h.take();
+        assert_eq!((trace.slow_count, trace.triggers, trace.rows.len()), (0, 1, 5));
+        assert!(trace.rows[..4].iter().all(|r| r.trigger_unix_us.is_none()));
+    }
 
     #[test]
     fn captures_overlapping_incidents_once_across_reports() {

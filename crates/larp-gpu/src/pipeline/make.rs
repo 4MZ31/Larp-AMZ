@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use super::Shader;
 
+mod anticipate;
 pub(super) mod latency;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -71,6 +72,8 @@ pub(crate) struct Pending {
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
     world: AtomicBool,
+    /// A bounded Radeon prefetch, or costly live creation kept before first use.
+    anticipated: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -113,6 +116,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            anticipated: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -134,6 +138,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            anticipated: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -177,6 +182,7 @@ impl Pending {
             done.notify_all();
             return;
         }
+        let watching = latency::watch(self);
         let timing = latency::start(self);
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
@@ -222,7 +228,8 @@ impl Pending {
         let world = !compute
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident = (compute && !defer_compute) || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
-        let warming = self.needs_blob_only(keep_resident);
+        let ahead = self.anticipated.load(Ordering::Relaxed) && anticipate::allowed();
+        let warming = self.needs_blob_only(keep_resident || ahead);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
@@ -272,13 +279,30 @@ impl Pending {
         if skipped {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
-        let Some(made) = warmed else {
+        if watching {
+            latency::replay(self, warmed.as_ref().map(Option::is_some), keep_drawn);
+        }
+        // A failed speculative attempt must not consume the first draw's
+        // retry. A concurrent request already waiting under QUEUE still
+        // needs a terminal answer. Explicit compiler refusals exit above.
+        let Some(made) = warmed.filter(|made| made.is_some() || !self.release_failed_anticipation()) else {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
             return;
         };
-        if made.is_none() || !self.release_if_unasked(keep_resident) {
+        let retain = if ahead {
+            anticipate::allowed()
+        } else {
+            made.is_some() && PHASES_DONE.load(Ordering::Relaxed) && !holding_input()
+                && self.needs_blob_only(keep_resident)
+                && anticipate::keep_slow(self, latency::driver_time())
+        };
+        if made.is_none() || !self.release_if_unasked(keep_resident || retain) {
+            if retain && made.is_some() {
+                self.anticipated.store(true, Ordering::Relaxed);
+                anticipate::KEPT.fetch_add(1, Ordering::Relaxed);
+            }
             if world && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
@@ -309,6 +333,10 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+    }
+
+    fn release_failed_anticipation(&self) -> bool {
+        self.anticipated.load(Ordering::Relaxed) && self.release_if_unasked(false)
     }
 
     /// Leaves a disk-warmed pipeline available to be queued by its first
@@ -677,6 +705,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
+        if p.anticipated.load(Ordering::Relaxed) && p.made.get().is_some_and(Option::is_some) {
+            anticipate::HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        if latency::watched(p) {
+            let ready = p.made.get().is_some_and(Option::is_some);
+            tracing::info!(pso = %p.key(), frame, ready, "PSO first request");
+        }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -692,7 +727,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             wait_for(p, frame, true);
             return p.made.get()?.as_deref();
         }
-        start(p, REQUESTED);
+        start(p, REQUESTED, false);
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -967,10 +1002,18 @@ fn wait_for(p: &Arc<Pending>, frame: u64, warm_claim: bool) {
             LIVE_WORKER_COUNT.fetch_add(1, Ordering::Relaxed);
         }
     }
-    if playing && !here {
-        latency::report(p, frame, started, resumed);
+    if playing && (!here || warm_claim) {
+        latency::report(p, frame, started, resumed, warm_claim);
+        if warm_claim {
+            anticipate::after_claim(p, waited);
+        }
     }
     if long_in_play(waited, holding_input()) {
+        // By now both the recipe and first draw are known. Wake the next
+        // sweep, never the disk writer or a manifest flush on this thread.
+        if playing && p.made.get().is_some_and(Option::is_some) && base_mesh(p) && native_amd_ready() {
+            super::blobs::expedite_save();
+        }
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1174,13 +1217,15 @@ impl MemoryWindow {
 
 /// Calls completed during play and their session peaks. Emitted by the
 /// watchdog reporter only when one of the counters changes.
-fn report_live_pipeline_waits(previous: &mut (u64, u64)) {
+fn report_live_pipeline_waits(previous: &mut (u64, u64, u64, u64)) {
     let warm = LIVE_WARM_COUNT.load(Ordering::Relaxed);
     let worker = LIVE_WORKER_COUNT.load(Ordering::Relaxed);
-    if *previous == (warm, worker) {
+    let kept = anticipate::KEPT.load(Ordering::Relaxed);
+    let hits = anticipate::HITS.load(Ordering::Relaxed);
+    if *previous == (warm, worker, kept, hits) {
         return;
     }
-    *previous = (warm, worker);
+    *previous = (warm, worker, kept, hits);
     // Only the watchdog samples system commit, never a draw waiting on a
     // worker. The guard stays latched even if Windows later grows the limit.
     let commit = SystemCommit::sample();
@@ -1189,6 +1234,8 @@ fn report_live_pipeline_waits(previous: &mut (u64, u64)) {
         retention_paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
         resident_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+        anticipated_kept = kept,
+        anticipated_ready_on_first_draw = hits,
         warm_claims = warm,
         warm_claim_max_us = LIVE_WARM_MAX_US.load(Ordering::Relaxed),
         worker_waits = worker,
@@ -1216,7 +1263,7 @@ fn feeder() {
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
             let mut last_pacing = Instant::now();
-            let mut previous_pacing = (0, 0);
+            let mut previous_pacing = (0, 0, 0, 0);
             let mut memory = MemoryWindow::default();
             let report_memory = crate::cardzones::stage_times();
             loop {
@@ -1248,13 +1295,17 @@ fn feeder() {
                 // Observe pressure even in stretches without a new PSO. Keep
                 // the one-way safety latch independent of profiling settings.
                 let native_amd = native_amd_ready();
-                if (report_memory || native_amd || !DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
-                    && let Some(commit) = SystemCommit::sample()
-                {
-                    crate::host::waits::sample_memory(commit.headroom(), commit.limit, native_amd);
-                    observe_drawn_commit(&commit);
-                    if report_memory {
-                        memory.record(commit, crate::frame::current());
+                if report_memory || native_amd || !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+                    let sample = SystemCommit::sample();
+                    if native_amd {
+                        anticipate::observe(sample.as_ref());
+                    }
+                    if let Some(commit) = sample {
+                        crate::host::waits::sample_memory(commit.headroom(), commit.limit, native_amd);
+                        observe_drawn_commit(&commit);
+                        if report_memory {
+                            memory.record(commit, crate::frame::current());
+                        }
                     }
                 }
                 if last_pacing.elapsed() >= Duration::from_secs(5) {
@@ -1509,7 +1560,7 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
-fn queue(p: &Arc<Pending>) {
+fn queue(p: &Arc<Pending>, listed: bool) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
@@ -1517,7 +1568,10 @@ fn queue(p: &Arc<Pending>) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+        // Only the background catalog reader can initiate a drawn-list
+        // read here. Keep disk access off the title thread and outside QUEUE.
+        let prior = listed && prior_mesh(p, || native_amd_ready() && keep_drawn_pipeline(p.key()));
+        start(p, QUEUED, prior);
     }
 }
 
@@ -1579,7 +1633,7 @@ fn register_creation(p: Pending, on_demand: bool) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    queue(&p, false);
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
@@ -1597,7 +1651,7 @@ fn register_creation(p: Pending, on_demand: bool) -> Arc<Pending> {
     {
         let q = shared(Pending::quad_of(&p));
         if q.made.get().is_none() {
-            queue(&q);
+            queue(&q, false);
             QUAD_AT_CREATION.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1708,6 +1762,9 @@ fn listed() {
             LISTED_QUEUED.store(true, Ordering::Relaxed);
             return;
         }
+        let mut catalog = (native_amd_ready() && keep_drawn_pipelines_enabled()
+            && !keep_graphics_pipelines() && SystemCommit::sample().as_ref().is_some_and(anticipate::enough_room))
+            .then(anticipate::Catalog::default);
         let with_variant = super::created::quads();
         let [mut queued, mut variants] = [0u64; 2];
         // What is read here is also what the first save of the list needs
@@ -1715,7 +1772,10 @@ fn listed() {
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
-            queue(&p);
+            queue(&p, true);
+            if let Some(catalog) = &mut catalog {
+                catalog.note(&p);
+            }
             queued += 1;
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
@@ -1733,11 +1793,14 @@ fn listed() {
             if let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
-                queue(&shared(Pending::quad_of(&p)));
+                queue(&shared(Pending::quad_of(&p)), false);
                 variants += 1;
             }
             p
         }));
+        if let Some(catalog) = catalog {
+            catalog.publish();
+        }
         let without_shader = match read {
             Some(Ok(read)) => {
                 let n = read.without_shader;
@@ -2095,6 +2158,17 @@ fn native_amd_ready() -> bool {
     })
 }
 
+fn base_mesh(p: &Pending) -> bool {
+    p.base.is_none() && p.shaders.iter().any(|s| s.stage == "mesh")
+}
+
+// A drawn mesh recipe is useful even if the build changed and the warm
+// manifest has to be rebuilt. Prefer it to speculative graphics while the
+// title is held. Pending::make still checks the commit guard at creation.
+fn prior_mesh(p: &Pending, eligible: impl FnOnce() -> bool) -> bool {
+    !p.warmed.load(Ordering::Relaxed) && base_mesh(p) && eligible()
+}
+
 // A new in-play mesh PSO can take hundreds of milliseconds. Start it
 // before speculative graphics jobs and run it at normal priority from
 // the outset, without bypassing a requested job or retaining a new PSO.
@@ -2102,9 +2176,8 @@ fn live_mesh(p: &Pending) -> bool {
     PHASES_DONE.load(Ordering::Relaxed)
         && !AT_PHASES.load(Ordering::Relaxed)
         && !holding_input()
-        && p.base.is_none()
         && !p.warmed.load(Ordering::Relaxed)
-        && p.shaders.iter().any(|s| s.stage == "mesh")
+        && base_mesh(p)
         && native_amd_ready()
 }
 
@@ -2200,7 +2273,7 @@ static AVAILABLE: Condvar = Condvar::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
-fn start(p: &Arc<Pending>, priority: u8) {
+fn start(p: &Arc<Pending>, priority: u8, prior: bool) {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
@@ -2212,7 +2285,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
-    let prefer_mesh = priority == QUEUED && live_mesh(p);
+    let prefer_mesh = priority == QUEUED && (prior || live_mesh(p));
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push_ordered(p, priority, prefer_mesh) {
         if new {
@@ -3553,6 +3626,21 @@ mod tests {
     }
 
     #[test]
+    fn failed_prefetch_releases_once_but_a_racing_draw_needs_an_answer() {
+        let p = pending("pixel", "failed anticipation");
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!p.release_failed_anticipation());
+        p.anticipated.store(true, Ordering::Relaxed);
+        assert!(p.release_failed_anticipation());
+        assert!(p.made.get().is_none());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        p.asked.store(7, Ordering::Relaxed);
+        assert_eq!(Queue::new().claim(&p, true), Some(true));
+        assert!(!p.release_failed_anticipation());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
     fn queue_makes_asked_first_then_compute_then_graphics() {
         let mut queue = Queue::new();
         let [v1, c1, v2, c2] =
@@ -3565,6 +3653,17 @@ mod tests {
         assert_eq!(queue.push(&v2, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn catalog_mesh_priority_excludes_speculation_variants_and_released_jobs() {
+        let mesh = pending("mesh", "drawn");
+        assert!(prior_mesh(&mesh, || true));
+        assert!(!prior_mesh(&mesh, || false));
+        assert!(!prior_mesh(&pending("vertex", "other"), || panic!("not mesh")));
+        assert!(!prior_mesh(&Pending::quad_of(&mesh), || panic!("quad")));
+        mesh.warmed.store(true, Ordering::Relaxed);
+        assert!(!prior_mesh(&mesh, || panic!("released")));
     }
 
     #[test]

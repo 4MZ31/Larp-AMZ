@@ -13,6 +13,10 @@ impl Timer {
         Self(crate::cardzones::stage_times().then(Instant::now))
     }
 
+    pub(super) fn split(&self) -> Self {
+        Self(self.0)
+    }
+
     pub(super) fn mark(&mut self, counter: &waits::Counter) {
         if let Some(start) = &mut self.0 {
             let end = Instant::now();
@@ -106,8 +110,89 @@ pub(super) fn textures(events: usize, mip_uploads: usize, mip_copies: usize) {
     }
 }
 
+/// One tuple for the slowest recording in a window. Neither the submission
+/// nor the report producer waits for the other. Resolution covers textures
+/// not yet available at first touch, including a wait for another creator.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct MipBatch {
+    frame: u64,
+    record_us: u64,
+    create_ns: u64,
+    producer_ns: u64,
+    max_create_ns: u64,
+    max_producer_ns: u64,
+    creates: usize,
+    failed: usize,
+    cold_lookups: usize,
+    cold_bytes: u64,
+    ops: usize,
+    textures: usize,
+    uploads: usize,
+    copies: usize,
+}
+
+static MIP_PEAK: std::sync::Mutex<Option<MipBatch>> = std::sync::Mutex::new(None);
+static MIP_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+impl MipBatch {
+    pub(super) fn resolve<'a>(&mut self, hosted: &'a crate::texevents::Hosted) -> Option<&'a super::ID3D12Resource> {
+        if let Some(texture) = hosted.made() {
+            return Some(texture);
+        }
+        if hosted.unmade() {
+            return None; // A cached failure cannot trigger another creation.
+        }
+        let start = crate::cardzones::stage_times().then(Instant::now);
+        let (texture, creator) = hosted.texture_request(crate::texevents::Maker::Drain);
+        if let Some(start) = start {
+            self.cold(start.elapsed().as_nanos() as u64, creator, hosted.bytes());
+        }
+        texture
+    }
+
+    fn cold(&mut self, ns: u64, creator: bool, bytes: Option<u64>) {
+        self.cold_lookups += 1;
+        self.cold_bytes += bytes.unwrap_or(0);
+        self.failed += usize::from(bytes.is_none());
+        if creator {
+            self.creates += 1;
+            self.create_ns += ns;
+            self.max_create_ns = self.max_create_ns.max(ns);
+        } else {
+            // Includes an already completed race. These are wall times at
+            // the consumer, not a measure of how long the producer worked.
+            self.producer_ns += ns;
+            self.max_producer_ns = self.max_producer_ns.max(ns);
+        }
+    }
+
+    fn keep(self, peak: &mut Option<Self>) {
+        if peak.is_none_or(|p| self.record_us > p.record_us) {
+            *peak = Some(self);
+        }
+    }
+
+    pub(super) fn finish(self, timer: &mut Timer, ops: usize, textures: usize, uploads: usize, copies: usize) {
+        let Some(start) = timer.0 else { return };
+        timer.mark(&waits::MIPS_RECORD);
+        let record_us = timer.0.unwrap().duration_since(start).as_micros() as u64;
+        if record_us < 1000 {
+            return;
+        }
+        let frame = crate::frame::current();
+        let sample = Self { frame, record_us, ops, textures, uploads, copies, ..self };
+        if let Ok(mut peak) = MIP_PEAK.try_lock() {
+            sample.keep(&mut peak);
+        } else {
+            MIP_SKIPPED.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Snapshot {
+    mip_peak: Option<MipBatch>,
+    mip_skipped: u64,
     buffers: [u64; N],
     max_list: u64,
     textures: [u64; 3],
@@ -120,6 +205,8 @@ pub(crate) fn take() -> Snapshot {
     static ALLOC_BASE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     static TEX_BASE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     Snapshot {
+        mip_peak: MIP_PEAK.try_lock().ok().and_then(|mut peak| peak.take()),
+        mip_skipped: MIP_SKIPPED.swap(0, Relaxed),
         buffers: delta(&COPY_COUNTS, &BASE),
         max_list: MAX_LIST.swap(0, Relaxed),
         textures: delta(&TEXTURES, &TEX_BASE),
@@ -130,6 +217,21 @@ pub(crate) fn take() -> Snapshot {
 
 impl Snapshot {
     pub(crate) fn report(&self, window: u64, frames: u64) {
+        if let Some(p) = self.mip_peak {
+            tracing::info!(
+                window, frame = p.frame, record_us = p.record_us,
+                resolve_us = (p.create_ns + p.producer_ns) / 1_000,
+                creates = p.creates, create_us = p.create_ns / 1_000, max_create_us = p.max_create_ns / 1_000,
+                producer_lookups = p.cold_lookups - p.creates, producer_us = p.producer_ns / 1_000,
+                max_producer_us = p.max_producer_ns / 1_000, failed = p.failed,
+                cold_lookups = p.cold_lookups, cold_bytes = p.cold_bytes, ops = p.ops,
+                textures = p.textures, uploads = p.uploads, copies = p.copies,
+                "Mip recording peak"
+            );
+        }
+        if self.mip_skipped != 0 {
+            tracing::info!(window, samples = self.mip_skipped, "Mip recording samples skipped");
+        }
         let bytes = |k: CopyClass| self.buffers[2 * k as usize + 1];
         tracing::info!(
             window, frames,
@@ -194,9 +296,11 @@ fn runs<T, K: Eq>(items: impl Iterator<Item = T>, key: impl Fn(&T) -> K) -> impl
     })
 }
 
-pub(super) fn retire_uploads<'a>(buffers: impl Iterator<Item = &'a super::ID3D12Resource>) {
+pub(super) fn retire_uploads(buffers: impl Iterator<Item = super::ID3D12Resource>) {
     use windows::core::Interface;
-    let mut holds = runs(buffers, |b| b.as_raw()).cloned();
+    // Keep the first owned reference in each run alive while dropping its
+    // duplicates. This saves an AddRef/Release pair per retained buffer.
+    let mut holds = runs(buffers, |b| b.as_raw());
     let Some(first) = holds.next() else { return };
     let Some(second) = holds.next() else { return super::retire(first) };
     // One retirement entry and lock acquisition for this list.
@@ -215,6 +319,41 @@ pub(super) fn separate<T>(mut uploads: Vec<T>, readback: impl FnMut(&mut T) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mip_resolution_separates_own_attempts_from_another_producer() {
+        let mut p = MipBatch::default();
+        p.cold(1_000, true, Some(4_096));
+        p.cold(5_000, false, Some(8_192));
+        p.cold(9_000, true, None);
+        p.cold(1, false, None);
+        assert_eq!((p.cold_lookups, p.cold_bytes, p.creates, p.failed), (4, 12_288, 2, 2));
+        assert_eq!((p.create_ns, p.max_create_ns), (10_000, 9_000));
+        assert_eq!((p.producer_ns, p.max_producer_ns), (5_001, 5_000));
+    }
+
+    #[test]
+    fn owned_holds_survive_duplicate_releases_until_the_batch_drops() {
+        use std::sync::Arc;
+        let a = Arc::new(1);
+        let watch = Arc::downgrade(&a);
+        let inputs = [a.clone(), a.clone(), Arc::new(2), a];
+        let holds: Vec<_> = runs(inputs.into_iter(), Arc::as_ptr).collect();
+        assert_eq!(holds.len(), 3);
+        assert_eq!(watch.strong_count(), 2);
+        drop(holds);
+        assert!(watch.upgrade().is_none());
+    }
+
+    #[test]
+    fn mip_peak_keeps_the_entire_slowest_batch() {
+        let mut peak = None;
+        for (frame, record_us, uploads) in [(7, 1200, 123), (8, 3200, 40), (9, 1700, 987)] {
+            MipBatch { frame, record_us, uploads, ..Default::default() }.keep(&mut peak);
+        }
+        let p = peak.unwrap();
+        assert_eq!((p.frame, p.record_us, p.uploads), (8, 3200, 40));
+    }
 
     #[test]
     fn texture_order_survives_promotion_and_failed_creation() {

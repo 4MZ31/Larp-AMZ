@@ -38,11 +38,11 @@
 //!   the pipeline's SPIR-V, while vkd3d-proton keeps no cache of its own
 //!   ([`prepare_host`]); with its own cache a blob holds no driver data.
 //! - The list of the title's creations (`created`) is appended to by the
-//!   writer (at most every 20 s, from the sweep), and at the end.
+//!   writer (normally every 20 s, from the sweep), and at the end.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -929,15 +929,40 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     }
 }
 
-/// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+static EXPEDITE: AtomicBool = AtomicBool::new(false);
+
+/// A costly mesh wait has ended. Let the sweep request the recipe save
+/// sooner, coalescing any concurrent waiters into a single writer job.
+pub(super) fn expedite_save() {
+    EXPEDITE.store(true, Relaxed);
+}
+
+fn save_due(elapsed_ms: u64, expedite: &AtomicBool) -> bool {
+    if elapsed_ms < 2_000 {
+        return false;
+    }
+    expedite.swap(false, Relaxed) || elapsed_ms >= 20_000
+}
+
+#[test]
+fn costly_mesh_save_is_coalesced_without_changing_normal_cadence() {
+    let urgent = AtomicBool::new(false);
+    assert!(!save_due(19_999, &urgent));
+    assert!(save_due(20_000, &urgent));
+    urgent.store(true, Relaxed);
+    assert!(!save_due(1_999, &urgent));
+    urgent.store(true, Relaxed);
+    assert!(save_due(2_000, &urgent));
+    assert!(!save_due(2_000, &urgent));
+}
+
+/// Called once a second by the host's sweep. Only queue a save for
+/// changed lists or newly written entries, normally at most every 20 s.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
+    if !save_due(now.saturating_sub(LAST.load(Relaxed)), &EXPEDITE) {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
