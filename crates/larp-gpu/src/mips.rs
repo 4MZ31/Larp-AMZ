@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1082,6 +1082,11 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            // Only on the storage worker, outside the handles and queue locks.
+            // Keep the normal drain responsible for copies and publication.
+            if d.complete_upload && precreate_enabled() {
+                hosted.precreate();
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1127,12 +1132,39 @@ pub fn landed(into: Destination, ok: bool) {
     });
 }
 
+fn precreate_enabled() -> bool {
+    static NATIVE_AMD: OnceLock<bool> = OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
+    let Some(host) = crate::host::host_if_initialized() else { return false };
+    *NATIVE_AMD.get_or_init(|| host.is_amd() && !crate::host::on_wine())
+        && crate::perf_flags::env_bool(&ON, "LARP_MIPS_PRECREATE", "mip texture creation on storage workers")
+}
+
+fn complete_upload(misplaced: bool, parts: usize, copies: usize) -> bool {
+    !misplaced && copies != 0 && copies == parts
+}
+
+#[test]
+fn mip_precreation_requires_a_complete_buffer_upload() {
+    assert!(complete_upload(false, 2, 2));
+    assert!(!complete_upload(false, 0, 0));
+    assert!(!complete_upload(false, 2, 0));
+    assert!(!complete_upload(false, 2, 1));
+    assert!(!complete_upload(true, 2, 2));
+}
+
+#[cfg(test)]
+mod precreate_test;
+
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 
 /// What a buffer's detiling made.
 struct Detiled {
     upload: Option<Op>,
+    /// Every piece in this buffer was placed and detiled, even if the
+    /// change still has other buffers in flight.
+    complete_upload: bool,
     /// The upload memory's mapping, from the start of its buffer (the
     /// footprints' offsets are from there): null with no upload.
     base: *const u8,
@@ -1275,6 +1307,7 @@ fn detile(
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
         upload: None,
+        complete_upload: false,
         base: std::ptr::null(),
         done: Vec::new(),
         misplaced: false,
@@ -1384,6 +1417,7 @@ fn detile(
             }
         }
     }
+    d.complete_upload = complete_upload(d.misplaced, parts.len(), copies.len());
     if !copies.is_empty() {
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
         d.base = data.wrapping_sub(at as usize).cast_const();

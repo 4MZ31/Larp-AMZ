@@ -1,16 +1,16 @@
-Larp-AMZ v0.0.7 (Radeon v17) | Windows x64 preview
-Public source https://github.com/4MZ31/Larp-AMZ/tree/v0.0.7
-SHA-256 bin/larp.exe ee3715c95e8b18fe32f95e48529abfe45cecac15c827156fbd82b69a92cadc04
-Rust 1.98.1 | cargo build --locked --offline --release -j 4 -p larp | LTO disabled | build paths remapped
+Larp-AMZ v0.0.8 (Radeon v19) | Windows x64 preview
+Public source https://github.com/4MZ31/Larp-AMZ/tree/v0.0.8
+SHA-256 bin/larp.exe f899f9e5cbc892b9feeb4a6f39ac04438bc585d250c17ddf6755868a4ed2bc8a
+Rust 1.98.1 | cargo build --locked --offline --release -j 1 -p larp | LTO disabled | build paths remapped
 FSR 4.1.2 Native | 2560 x 1440 | 60 FPS target | Frame generation OFF | Motion blur OFF
 XeSS SDK 3.0.2 · XeSS-FG 1.3.1.78 · XeLL 1.3.2.10
 Both launchers enable LARP_GPU_STAGE_TIMES, LARP_GPU_PASS_TIMES and LARP_GPU_LIGHTING_TIMES.
-Lighting profiling tracks 4096 signatures per queue and window and lists the 128 most expensive. The GPU marker budget remains unchanged.
+Default: early placement of streamed textures on native Windows Radeon when the memory budget allows.
+Control: add -NoMipPrecreate to either launcher to disable early placement for one run.
+Shared upload memory improvements from v18 are active in both modes.
 SHA-256 bin/lighting-unit-w.gs.dxil d7268096efebccd96529ee993ef5bcfd01fbe00d7e2c7164ef97b5baea0d56e5
-Windows AMD lighting pair 25ebc92075b62822 + 48e74d16cbfa45e3 uses the geometry shader for unit clip-space W.
-ScreenProbes ActivateRays optimization and generic indirect dispatch clamp.
 SHA-256 bin/radeon/lighting-unit-w.gs.dxil d7268096efebccd96529ee993ef5bcfd01fbe00d7e2c7164ef97b5baea0d56e5
-Radeon v17 updates system memory allocation, pipeline anticipation, texture transfers and lighting reports.
-Shader and pipeline cache keys remain unchanged from v0.0.6.
-Detailed timings are written to logs/gpu-timings.log. Both profiles use Windows display 1 by default.
-The release was compiled offline. In-game performance and stability remain unverified.
+Shader and pipeline cache keys remain unchanged from v0.0.7.
+Save logs/ for normal runs and logs-no-precreate/ for control runs before the next launch of each mode.
+Both profiles request Windows display 1 by default. DRED is off unless -Dred is supplied.
+This preview still needs in-game testing for performance, image quality and stability.

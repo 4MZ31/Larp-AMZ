@@ -89,14 +89,15 @@
 //! `at_handle`): a list moves that one for a use its resting state does
 //! not hold, and back before it closes (`HostList::own_use`).
 //!
-//! The queue's lock protects the queue: upload memory is made with no lock
-//! held and installed under the lock afterwards, what was decided before
+//! The queue's lock protects the queue: upload memory is made outside that
+//! lock and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use once_cell::sync::OnceCell;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
@@ -432,7 +433,7 @@ pub(crate) struct Hosted {
     title: [u32; 14],
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    made: OnceCell<Option<(ID3D12Resource, u64)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -494,7 +495,7 @@ static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
 pub(crate) enum Maker {
-    /// The texture thread, before it reads the levels' bytes.
+    /// The texture thread or a streaming worker preparing a mip upload.
     Thread = 0,
     /// A drain: its upload, or the read the texture thread had not
     /// reached.
@@ -537,6 +538,56 @@ fn placement_bytes_follow_the_successful_alignment_and_full_description() {
     assert_eq!(placement_bytes(asked, small, Placement { bytes: u64::MAX, ..placed() }), None);
 }
 
+// Only a demand failure is final. A failed speculative placement leaves
+// the same cell available to the drain or slot, including a waiting one.
+fn resolve_texture<T>(
+    cell: &OnceCell<Option<T>>,
+    speculative: bool,
+    make: impl FnOnce() -> Option<T>,
+) -> (Option<&T>, bool) {
+    let mut creator = false;
+    let result = cell.get_or_try_init(|| {
+        creator = true;
+        match make() {
+            None if speculative => Err(()),
+            result => Ok(result),
+        }
+    });
+    (result.ok().and_then(Option::as_ref), creator)
+}
+
+#[test]
+fn speculative_texture_failure_allows_demand_retry_but_demand_failure_is_final() {
+    let cell = OnceCell::new();
+    assert_eq!(resolve_texture(&cell, true, || None), (None, true));
+    assert!(cell.get().is_none());
+    assert_eq!(resolve_texture(&cell, false, || Some(7)), (Some(&7), true));
+    assert_eq!(resolve_texture(&cell, true, || panic!("duplicate placement")), (Some(&7), false));
+
+    let failed = OnceCell::<Option<u8>>::new();
+    assert_eq!(resolve_texture(&failed, false, || None), (None, true));
+    for speculative in [true, false] {
+        assert_eq!(resolve_texture(&failed, speculative, || panic!("cached failure")), (None, false));
+    }
+}
+
+#[test]
+fn a_streaming_worker_and_drain_publish_only_one_texture() {
+    let cell = OnceCell::new();
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let (start, cell) = (&start, &cell);
+            s.spawn(move || {
+                start.wait();
+                let (value, creator) = resolve_texture(cell, i % 2 == 0, || Some(i));
+                assert_eq!(creator, value == Some(&i));
+            });
+        }
+    });
+    assert!(cell.get().unwrap().is_some());
+}
+
 impl Hosted {
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
@@ -546,7 +597,7 @@ impl Hosted {
         Some(Hosted {
             desc,
             title: shape.desc,
-            made: OnceLock::new(),
+            made: OnceCell::new(),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -580,6 +631,10 @@ impl Hosted {
         self.rest
     }
 
+    pub(crate) fn is_loaded_handle(&self) -> bool {
+        self.rest.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0 != 0
+    }
+
     /// The host's description of it.
     pub(crate) fn desc(&self) -> &D3D12_RESOURCE_DESC {
         &self.desc
@@ -609,17 +664,45 @@ impl Hosted {
         self.texture_request(by).0
     }
 
-    /// The flag tells the caller whether its closure ran, including a failed
-    /// allocation. A competing caller observes the result of that same attempt.
+    /// A placement alone never marks the texture ready or changes copy order.
+    pub(crate) fn precreate(&self) {
+        use crate::host::transfers::Precreation;
+        if self.made.get().is_some() {
+            return;
+        }
+        let start = crate::cardzones::stage_times().then(std::time::Instant::now);
+        // A demand placement may exceed the target if no free block fits.
+        // Leave that decision to the consumer when memory is tight.
+        let outcome = if crate::cardmem::may_grow(crate::texheap::BLOCK) {
+            match self.request(Maker::Thread, true) {
+                (_, false) => Precreation::Raced,
+                (Some(_), true) => Precreation::Made,
+                (None, true) => Precreation::Failed,
+            }
+        } else {
+            Precreation::Deferred
+        };
+        if let Some(start) = start {
+            crate::host::transfers::mip_precreate(start.elapsed(), outcome);
+        }
+    }
+
+    /// The flag tells the caller whether it attempted a demand allocation.
     pub(crate) fn texture_request(&self, by: Maker) -> (Option<&ID3D12Resource>, bool) {
-        let mut creator = false;
-        let result = self.made
-            .get_or_init(|| {
-                creator = true;
+        self.request(by, false)
+    }
+
+    fn request(&self, by: Maker, speculative: bool) -> (Option<&ID3D12Resource>, bool) {
+        let (result, creator) = resolve_texture(
+            &self.made,
+            speculative,
+            || {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
                 let Some((texture, placement)) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
+                    if !speculative {
+                        NOT_MADE.fetch_add(1, Relaxed);
+                    }
                     return None;
                 };
                 // SAFETY: plain queries on a live resource and device.
@@ -655,10 +738,9 @@ impl Hosted {
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
                 Some((texture, bytes))
-            })
-            .as_ref()
-            .map(|(texture, _)| texture);
-        (result, creator)
+            },
+        );
+        (result.map(|(texture, _)| texture), creator)
     }
 
     /// The texture if it was made.
@@ -1063,7 +1145,7 @@ enum Want {
     Arena,
 }
 
-/// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
+/// Upload memory made for a [`Want`], outside the queue lock ([`make_upload`]).
 enum Made {
     Own(ID3D12Resource, *mut u8),
     Arena(Arena),
@@ -1073,7 +1155,7 @@ enum Made {
 /// writes the bytes.
 type Cut = (ID3D12Resource, u64, *mut u8);
 
-/// The upload memory `want` asks for. Called with no lock held: a creation
+/// The upload memory `want` asks for. Called outside the queue lock: a creation
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
     let host = crate::host::host()?;
@@ -1121,6 +1203,99 @@ impl Queue {
     }
 }
 
+enum UploadClaim<'a, T> {
+    Ready(T),
+    Make(Want, Option<std::sync::MutexGuard<'a, ()>>),
+}
+
+// Several producers can miss the same arena before a single 32 MiB buffer
+// is ready. Only an arena miss on native Radeon takes the creation lock.
+// A miss drops QUEUE before waiting. Keep the guard through publication.
+fn claim_upload<'a, T>(
+    probe: impl Fn() -> Option<Result<T, Want>>,
+    gate: impl FnOnce() -> Option<&'a Mutex<()>>,
+) -> Option<UploadClaim<'a, T>> {
+    let want = match probe()? {
+        Ok(cut) => return Some(UploadClaim::Ready(cut)),
+        Err(want) => want,
+    };
+    let lock = match want { Want::Arena => gate(), Want::Own(_) => None };
+    let Some(lock) = lock else {
+        return Some(UploadClaim::Make(want, None));
+    };
+    let start = crate::cardzones::stage_times().then(std::time::Instant::now);
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let waited = start.map(|t| t.elapsed());
+    let retry = probe()?;
+    if let Some(wait) = waited {
+        crate::host::transfers::arena_retry(wait, retry.is_ok());
+    }
+    Some(match retry {
+        Ok(cut) => UploadClaim::Ready(cut),
+        Err(want) => UploadClaim::Make(want, Some(guard)),
+    })
+}
+
+#[test]
+fn concurrent_arena_misses_recheck_after_publication_or_failure() {
+    let lock = Mutex::new(());
+    let miss = || Some(Err::<(), _>(Want::Arena));
+    let failed = claim_upload(miss, || Some(&lock)).unwrap();
+    assert!(lock.try_lock().is_err());
+    drop(failed); // make_upload failed without publishing.
+    let allowed = std::cell::Cell::new(true);
+    assert!(claim_upload(|| allowed.replace(false).then(miss).flatten(), || Some(&lock)).is_none());
+    assert!(lock.try_lock().is_ok());
+    let own = claim_upload(|| Some(Err::<(), _>(Want::Own(ARENA))), || panic!("dedicated upload"));
+    assert!(matches!(own, Some(UploadClaim::Make(Want::Own(_), None))));
+    assert!(matches!(claim_upload(miss, || None), Some(UploadClaim::Make(Want::Arena, None))));
+
+    let missed = std::sync::Barrier::new(12);
+    let published = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..12 {
+            s.spawn(|| {
+                let probe = || if published.load(Relaxed) { Some(Ok(())) } else { miss() };
+                let gate = || { missed.wait(); Some(&lock) };
+                if let Some(UploadClaim::Make(_, _guard)) = claim_upload(probe, gate) {
+                    assert!(!published.swap(true, Relaxed));
+                }
+            });
+        }
+    });
+    assert!(published.load(Relaxed));
+}
+
+#[test]
+#[ignore = "requires native Radeon D3D12"]
+fn concurrent_texture_uploads_share_one_native_radeon_arena() {
+    const SIZE: u64 = 1 << 20;
+    let host = crate::host::host().unwrap();
+    assert!(host.is_amd() && !crate::host::on_wine());
+    assert!(with_queue(|q| q.arena.is_none()), "run this test in a fresh process");
+    let before = crate::host::transfers::texture_allocations();
+    let ready = std::sync::Barrier::new(12);
+    let mut cuts = std::thread::scope(|s| {
+        let jobs: Vec<_> = (0..12).map(|_| s.spawn(|| {
+            ready.wait();
+            let (buffer, at, data) = upload_memory(SIZE).unwrap();
+            (buffer, at, data as usize)
+        })).collect();
+        jobs.into_iter().map(|j| j.join().unwrap()).collect::<Vec<_>>()
+    });
+    cuts.sort_by_key(|(_, at, _)| *at);
+    for (i, (buffer, at, data)) in cuts.iter().enumerate() {
+        assert_eq!(buffer, &cuts[0].0);
+        assert_eq!(*at, i as u64 * SIZE);
+        assert_eq!(*data, cuts[0].2 + *at as usize);
+    }
+    if crate::cardzones::stage_times() {
+        let after = crate::host::transfers::texture_allocations();
+        assert_eq!(after[0] - before[0], 1);
+        assert_eq!(after[1] - before[1], ARENA);
+    }
+}
+
 /// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
 /// queue with the cut in the same lock section. `may` decides under the
 /// lock whether to cut at all (`None` if not).
@@ -1133,16 +1308,23 @@ impl Queue {
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let want = {
+    let probe = || {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
             return None;
         }
-        match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
-            Err(want) => want,
-        }
+        Some(q.cut(len, None).map(|(cut, _)| (g, cut)))
+    };
+    let gate = || {
+        static CREATOR: Mutex<()> = Mutex::new(());
+        static NATIVE_AMD: OnceLock<bool> = OnceLock::new();
+        let host = crate::host::host_if_initialized()?;
+        (*NATIVE_AMD.get_or_init(|| !crate::host::on_wine() && host.is_amd())).then_some(&CREATOR)
+    };
+    let (want, creator) = match claim_upload(probe, gate)? {
+        UploadClaim::Ready((mut g, cut)) => return Some(then(g.as_mut().unwrap(), cut)),
+        UploadClaim::Make(want, guard) => (want, guard),
     };
     let bytes = match want { Want::Arena => ARENA, Want::Own(size) => size };
     let start = crate::cardzones::stage_times().then(std::time::Instant::now);
@@ -1155,12 +1337,14 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
+        drop(creator);
         drop(made);
         return None;
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
+    drop(creator);
     drop(spare);
     Some(r)
 }

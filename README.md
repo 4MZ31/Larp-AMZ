@@ -1,12 +1,12 @@
 # Larp-AMZ for AMD Radeon
 
-[Download v0.0.7 for Windows x64](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.0.7/Larp-AMZ-v0.0.7-Windows-x64.zip) · [Release notes](https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.0.7) · [SHA-256 checksums](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.0.7/SHA256SUMS.txt) · [Source ZIP](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.0.7/Larp-AMZ-v0.0.7-source.zip)
+[Download v0.0.8 for Windows x64](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.0.8/Larp-AMZ-v0.0.8-Windows-x64.zip) · [Release notes](https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.0.8) · [SHA-256 checksums](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.0.8/SHA256SUMS.txt) · [Source ZIP](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.0.8/Larp-AMZ-v0.0.8-source.zip)
 
-Larp-AMZ is a Windows x64 build of the LARP compatibility layer for AMD Radeon. The **v0.0.7 preview** brings Radeon v17 to the public branch. It targets short stalls during streaming and adds a native-resolution benchmark preset. Performance and stability still need in-game testing.
+Larp-AMZ is a Windows x64 build of the LARP compatibility layer for AMD Radeon. The **v0.0.8 preview (Radeon v19)** tests a change to texture streaming. Storage workers can create textures while preparing uploads, leaving fewer allocations for the thread that submits graphics commands. The effect on gameplay still needs testing.
 
 ## Play with the included preset
 
-1. Download the **Windows x64** ZIP and extract it to a new writable folder. Open the extracted `Larp-AMZ v0.0.7` folder. Keep your previous installation and saves separate. You need your own game files.
+1. Download the **Windows x64** ZIP and extract it to a new writable folder. Open the extracted `Larp-AMZ v0.0.8` folder. Keep your previous installation and saves separate. You need your own game files.
 2. Run `configure.cmd` and select the folder containing `game_scarlett_master.exe`.
 3. Start `series-s.cmd` for Series S or `series-x.cmd` for Series X. Both launchers use the same executable. The first launch may take longer while shaders and pipelines are prepared.
 4. Use **F10** for graphics settings and **F9** for performance information.
@@ -15,12 +15,14 @@ The preset requests FSR 4.1.2 Native at 2560 x 1440, a 60 FPS target, frame gene
 
 ## Help investigate stutters
 
-The runtime can reuse system memory when several threads request buffers together. On Windows Radeon systems with enough free memory, a slow pipeline reload can trigger preparation of related variants. Texture diagnostics separate local work from time spent resolving another producer’s requests. Lighting profiling reuses matching labels without changing shader math.
+On native Windows Radeon, the default path tries to create streamed textures after their data is ready and the memory budget allows it. If early creation fails, the normal path can try again. Both modes also share the v18 improvement for simultaneous requests for upload memory.
 
-Warm up the route once, then repeat it with the same Series profile and graphics settings. Record your GPU, driver, session length and the time of any visible stutter. Exit normally and save the logs before restarting. Review files for personal information before sharing excerpts. Use the [route comparison tool](tools/frame-report/routes.md) with `--no-fg` for both runs.
+Compare `.\series-x.cmd` with `.\series-x.cmd -NoMipPrecreate` in PowerShell. Use `series-s.cmd` for both runs if you play on Series S. The switch disables early placement for one run and writes to `logs-no-precreate/`. The default run writes to `logs/`. Both modes use the same local cache and settings.
 
-- `logs/gpu-timings.log` reports frame intervals, rolling 1% and 0.1% lows, transfers, queue waits and GPU spans. The lows use rendered frames. Check `complete_minute=true` before comparing them.
-- The launcher writes standard error to `logs/play.log.err` while the game runs. After exit it appends the contents to `logs/play.log` and removes the separate file on success. If both remain, keep both. See [Reading frame pacing reports](packaging/windows-radeon/frame-pacing.md).
+Warm up the route once, then alternate modes on the same save with the same camera and graphics settings. Record your GPU, driver, session length and the time of any stutter, missing texture or unexpected pop-in. Exit normally and save each log folder before repeating that mode. Review files for personal information before sharing excerpts. Use the [route comparison tool](tools/frame-report/routes.md) with `--no-fg` for both runs.
+
+- In each folder, `gpu-timings.log` reports frame intervals, rolling 1% and 0.1% lows, transfers, queue waits and GPU spans. Compare `Mip precreation` with `Mip recording peak` and check `complete_minute=true` before comparing lows.
+- The launcher writes standard error to `play.log.err` while the game runs. After exit it appends the contents to `play.log` and removes the separate file on success. If both remain, keep both. See [Reading frame pacing reports](packaging/windows-radeon/frame-pacing.md).
 
 ## Optional DLSS 4.5 model M
 
@@ -30,7 +32,7 @@ Warm up the route once, then repeat it with the same Series profile and graphics
 
 ## Build from source
 
-Use the [v0.0.7 source tree](https://github.com/4MZ31/Larp-AMZ/tree/v0.0.7) and the Rust toolchain pinned in `rust-toolchain.toml`. From the repository root in PowerShell, run
+Use the [v0.0.8 source tree](https://github.com/4MZ31/Larp-AMZ/tree/v0.0.8) and the Rust toolchain pinned in `rust-toolchain.toml`. From the repository root in PowerShell, run
 
 ```powershell
 $env:CARGO_PROFILE_RELEASE_LTO = 'false'

@@ -54,6 +54,43 @@ static TEXTURES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 // The clock covers creation and mapping, outside the texture queue lock.
 static ALLOC: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+// Only arena misses on native Radeon. These wall times can overlap across
+// producers and are separate from the allocation and mapping times above.
+static ARENA_RETRIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+// Producer wall times can overlap. A racing producer can find another
+// caller already making the texture, so count those lookups separately.
+static PRECREATE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub(crate) enum Precreation {
+    Made,
+    Failed,
+    Raced,
+    Deferred,
+}
+
+pub(crate) fn mip_precreate(elapsed: std::time::Duration, outcome: Precreation) {
+    let ns = elapsed.as_nanos() as u64;
+    let [made, failed, raced, deferred, total, peak] = &PRECREATE;
+    let count = match outcome {
+        Precreation::Made => made,
+        Precreation::Failed => failed,
+        Precreation::Raced => raced,
+        Precreation::Deferred => deferred,
+    };
+    count.fetch_add(1, Relaxed);
+    total.fetch_add(ns, Relaxed);
+    peak.fetch_max(ns, Relaxed);
+}
+
+pub(crate) fn arena_retry(wait: std::time::Duration, reused: bool) {
+    let ns = wait.as_nanos() as u64;
+    let [creates, reuses, total, peak] = &ARENA_RETRIES;
+    (if reused { reuses } else { creates }).fetch_add(1, Relaxed);
+    total.fetch_add(ns, Relaxed);
+    peak.fetch_max(ns, Relaxed);
+}
+
 pub(crate) fn texture_allocations() -> [u64; 4] {
     ALLOC.each_ref().map(|n| n.load(Relaxed))
 }
@@ -122,6 +159,7 @@ pub(super) struct MipBatch {
     max_create_ns: u64,
     max_producer_ns: u64,
     creates: usize,
+    loaded_creates: usize,
     failed: usize,
     cold_lookups: usize,
     cold_bytes: u64,
@@ -146,6 +184,7 @@ impl MipBatch {
         let (texture, creator) = hosted.texture_request(crate::texevents::Maker::Drain);
         if let Some(start) = start {
             self.cold(start.elapsed().as_nanos() as u64, creator, hosted.bytes());
+            self.loaded_creates += usize::from(creator && hosted.is_loaded_handle());
         }
         texture
     }
@@ -197,6 +236,8 @@ pub(crate) struct Snapshot {
     max_list: u64,
     textures: [u64; 3],
     alloc: [u64; 4],
+    arena_retries: [u64; 4],
+    precreate: [u64; 6],
     waits: [u64; FOR_TILES + 1],
 }
 
@@ -211,6 +252,8 @@ pub(crate) fn take() -> Snapshot {
         max_list: MAX_LIST.swap(0, Relaxed),
         textures: delta(&TEXTURES, &TEX_BASE),
         alloc: delta(&ALLOC, &ALLOC_BASE),
+        arena_retries: ARENA_RETRIES.each_ref().map(|n| n.swap(0, Relaxed)),
+        precreate: PRECREATE.each_ref().map(|n| n.swap(0, Relaxed)),
         waits: WAITS.each_ref().map(|n| n.swap(0, Relaxed)),
     }
 }
@@ -226,11 +269,26 @@ impl Snapshot {
                 max_producer_us = p.max_producer_ns / 1_000, failed = p.failed,
                 cold_lookups = p.cold_lookups, cold_bytes = p.cold_bytes, ops = p.ops,
                 textures = p.textures, uploads = p.uploads, copies = p.copies,
+                loaded_creates = p.loaded_creates,
                 "Mip recording peak"
             );
         }
         if self.mip_skipped != 0 {
             tracing::info!(window, samples = self.mip_skipped, "Mip recording samples skipped");
+        }
+        let [attempts, reused, total, peak] = self.arena_retries;
+        if self.arena_retries != [0; 4] {
+            tracing::info!(
+                window, attempts, reused, wait_us = total / 1_000, max_wait_us = peak / 1_000,
+                "Texture upload arena demand"
+            );
+        }
+        if self.precreate != [0; 6] {
+            let [made, failed, raced, deferred, total, peak] = self.precreate;
+            tracing::info!(
+                window, made, failed, raced, deferred, worker_us = total / 1_000, max_worker_us = peak / 1_000,
+                "Mip precreation"
+            );
         }
         let bytes = |k: CopyClass| self.buffers[2 * k as usize + 1];
         tracing::info!(

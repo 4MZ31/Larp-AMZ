@@ -59,7 +59,7 @@ The unit-W geometry shader is checked against its pinned BLAKE3 digest in both l
 Use the [route comparison tool](../../tools/frame-report/routes.md) for two runs with the same graphics settings and cache conditions. Keep the first visit to an area separate from the return trip.
 
 1. Subtract `ge_100ms` from `ge_50ms` for the total number of rendered intervals from 50 ms up to but excluding 100 ms. `Slow frame summary` counts those observed by the recorder and gives their cumulative duration. `Slow frame sample` keeps up to four of the longest per collection. A sample can also appear in the context of a longer hitch with the same sequence number. Never add those rows to the totals. A busy recorder may miss samples.
-2. Both Windows profiles set `LARP_LOG_PSO` to the 32-digit key of a mesh pipeline that took 1.9 seconds to compile in v15. On native Radeon, look for `PSO replay` with `created=true`, `load_attempts=1` and `compile_attempts=0` to verify reuse of the driver blob. Check `PSO first request` for `ready=true` when the game needs it. A skipped warm job alone does not establish reuse. Previously drawn mesh pipelines can start ahead of speculative graphics jobs. A long mesh wait can request an earlier asynchronous save. New recipes still require a first encounter.
+2. Both Windows profiles set `LARP_LOG_PSO` to the 32-digit key of a mesh pipeline that blocked a draw for 563 ms in v18. On native Radeon, look for `PSO replay` with `created=true`, `load_attempts=1` and `compile_attempts=0` to verify reuse of the driver blob. Check `PSO first request` for `ready=true` when the game needs it. A skipped warm job alone does not establish reuse. Previously drawn mesh pipelines can start ahead of speculative graphics jobs. A long mesh wait can request an earlier asynchronous save. New recipes still require a first encounter.
 3. `Mip recording peak` identifies the slowest observed mip command batch taking at least 1 ms in the collection. `resolve_us` includes creating resources or waiting for concurrent creation. Check it against `record_us`, cold lookups, texture count and copy counts. A busy sampler can skip an observation. Do not treat the worst batch as the whole frame.
 4. `pc_heap_create_us` sums completed driver calls on all threads. `presenter_heap_us` covers calls on the thread sampling both ends of this interval and is omitted when those samples cannot be matched. `heap_overlap_starts` counts system heap calls starting while another is active. The counters cover different events. A call crossing a sample boundary can contribute to different intervals. Heap tables now have one lock per memory kind. No allocator lock is held during driver creation.
 5. In `GPU lighting timings`, `night_compute_ms_per_present` tracks `CS_IrradianceCache_Shade` (`a53a7977fe762268`) in every scene. Compare it with `pair_ms_per_present` for the unit-W tiled lighting pair and with the span counts. Both are measured before the top-128 display cutoff. Marker overflow remains separate. These measurements add no GPU timestamps or changes to shader code.
@@ -90,3 +90,51 @@ Keep the separate file too if the session or merge was interrupted.
   16 GiB commit headroom and 4 GiB available physical memory at admission.
 - Verify lighting_ticks against accounted_ticks. More direct label hits
   reduce CPU accounting work without changing shader math or GPU markers.
+
+## Texture upload arenas in v18
+
+On native Windows Radeon, producers that run out of space in the shared
+32 MiB texture upload buffer recheck space one at a time before creating
+another buffer. Dedicated uploads over 8 MiB bypass this step. The queue
+remains available during creation, but another producer can wait for the
+driver, including a drain that needs a fresh arena.
+
+With stage timings enabled, compare `Texture upload arena demand` across
+completed windows. `attempts` counts creation attempts after the recheck,
+`reused` counts cuts satisfied by rechecking. `wait_us` sums time acquiring
+the creation lock for both outcomes and `max_wait_us` is the longest wait.
+Rejected requests are omitted. Counters can straddle a window boundary.
+Creation and mapping remain in `texture_alloc_us`, including dedicated
+buffers. These times overlap across threads.
+
+For matched routes check long presentation intervals, preparation time,
+heap fallbacks and peak wait together. A reduction in allocation requests
+alone does not establish a frame time improvement. Keep raw incidents from
+filtered windows separate from the route statistics.
+
+## Streamed texture placement in v19
+
+On native Windows Radeon, a storage worker can create a texture after
+detiling a complete upload buffer. The drain still owns the copies,
+transitions and publication of readiness. Synchronous loaded handles and
+cache verification reads skip the experiment. A failed early placement
+leaves the texture available for a normal demand attempt.
+
+Run the same launcher with and without `-NoMipPrecreate`. The control
+writes to `logs-no-precreate`, the default to `logs`. Save each set before
+repeating. Both use the same local cache. Warm up before alternating three
+passes per setting, keeping the route, camera, profile and FG fixed.
+The [route protocol](../../tools/frame-report/routes.md) describes the
+filters. DRED sessions still go to their own diagnostics directory.
+
+With stage timings, `Mip precreation` counts placements made, failed,
+resolved by another caller (raced) or deferred by the memory budget.
+`worker_us` and `max_worker_us` measure the total and longest placement
+request on storage workers, including budget checks, deferrals and races.
+The 64 MiB headroom check does not reserve memory. These times overlap. A counter
+update may straddle a window boundary. In `Mip recording peak`,
+`loaded_creates` is the subset of demand attempts for synchronous loaded
+handles. Compare the remaining attempts, producer waits, long intervals,
+texture pop-in and memory pressure. Keep the optimization only if matched
+routes improve without visual or memory regressions, then remove the trial
+switch. Otherwise revert the experiment.

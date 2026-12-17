@@ -7,7 +7,7 @@
 # The shader cache, the
 # game's saves and settings, and the log stay there too: cache\, data\, logs\play.log (written anew at
 # each launch). Detailed GPU timings use logs\gpu-timings.log.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Dred)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Dred, [switch]$NoMipPrecreate)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -54,8 +54,9 @@ $env:LARP_DATA_DIR = Join-Path $here 'data'
 $env:LARP_GPU_STAGE_TIMES = '1'
 $env:LARP_GPU_PASS_TIMES = '1'
 $env:LARP_GPU_LIGHTING_TIMES = '1'
-# Track the mesh pipeline that took 1.9 s to compile during the v15 route.
-$env:LARP_LOG_PSO = 'fe4feb9d7999ef08c25a631d785d5858'
+# Track the mesh pipeline that blocked a draw for 563 ms during the v18 route.
+$env:LARP_LOG_PSO = 'c49c97fcdd54a61a7f328acb102506fe'
+if ($NoMipPrecreate) { $env:LARP_MIPS_PRECREATE = '0' }
 $env:LARP_FRAME_RATE = $opt['frame_rate']
 if ($opt['display_monitor'] -ne 'default') { $env:LARP_DISPLAY_MONITOR = [string]$displayMonitor }
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
@@ -69,6 +70,7 @@ if ($opt['fsr_fg_version'] -ne 'default') { $env:LARP_FSR_FG_VERSION = $opt['fsr
 # $env:LARP_HDR = '1'
 
 $logs = Join-Path $here 'logs'
+if ($NoMipPrecreate) { $logs = Join-Path $here 'logs-no-precreate' }
 if ($Dred) {
     $env:LARP_D3D12_DRED = '1'
     $env:LARP_LOG = 'info'
