@@ -45,9 +45,9 @@ def progression(folder: Path, title: str, times: dict) -> dict:
     mission = committed("SARC0015", 2, 22822, 31304)
     failures = []
     if not player:
-        failures.append("profil initial non confirme")
+        failures.append("initial player profile not confirmed")
     if not mission:
-        failures.append("deuxieme sauvegarde de mission absente ou hors sequence")
+        failures.append("second mission save missing or out of sequence")
     return dict(player=player, mission=mission, failures=failures)
 
 

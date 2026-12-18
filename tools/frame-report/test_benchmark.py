@@ -121,9 +121,41 @@ class ReplayTest(unittest.TestCase):
     def test_bad_timing_refused_before_execution(self):
         path = self.root / "bin/prologue-us.csv"
         path.write_bytes(path.read_bytes().replace(b"8969038", b"8969037", 1))
-        with mock.patch.object(bench, "execute") as game, self.assertRaisesRegex(ValueError, "Chronologie"):
+        console = io.StringIO()
+        with redirect_stdout(console), mock.patch.object(bench, "execute") as game, \
+                self.assertRaisesRegex(ValueError, "timeline differs"):
             self.launch()
         game.assert_not_called()
+        rejection, = self.base.glob("runs/*/rejected.json")
+        self.assert_archive_marker(console, rejection)
+
+    def assert_archive_marker(self, console, report):
+        lines = console.getvalue().splitlines()
+        self.assertRegex(report.parent.name, r"^\d{8}T\d{6}-\d{6}Z$")
+        self.assertEqual(lines[-1], f"LARP_BENCH_ARCHIVE={report.parent.name}")
+        self.assertEqual(sum(line.startswith("LARP_BENCH_ARCHIVE=") for line in lines), 1)
+
+    def test_no_archive_marker_when_archive_cannot_be_saved(self):
+        self.args.check = True
+        console = io.StringIO()
+        with redirect_stdout(console), mock.patch.object(bench.subprocess, "run"), \
+                mock.patch.object(Path, "rename", side_effect=OSError("cannot archive")), \
+                self.assertRaisesRegex(OSError, "cannot archive"):
+            self.launch()
+        self.assertNotIn("LARP_BENCH_ARCHIVE=", console.getvalue())
+
+    def test_interrupted_progress_keeps_archive_marker_on_its_own_line(self):
+        def interrupted(*args):
+            print("Prologue 20%", end="\r")
+            raise ValueError("interrupted")
+
+        console = io.StringIO()
+        with redirect_stdout(console), mock.patch.object(bench, "execute", interrupted), \
+                self.assertRaisesRegex(ValueError, "interrupted"):
+            self.launch()
+        rejection, = self.base.glob("runs/*/rejected.json")
+        self.assert_archive_marker(console, rejection)
+        self.assertIn(f"\nLARP_BENCH_ARCHIVE={rejection.parent.name}\n", console.getvalue())
 
     def test_summary_and_json_wait_for_shutdown_after_handoff(self):
         console = io.StringIO()
@@ -132,7 +164,8 @@ class ReplayTest(unittest.TestCase):
         def game(command, cwd, folder, env, ticks):
             self.simulate(command, cwd, folder, env, ticks)
             yield
-            self.assertNotIn("BILAN DU PROLOGUE", console.getvalue())
+            self.assertNotIn("PROLOGUE RESULTS", console.getvalue())
+            self.assertNotIn("LARP_BENCH_ARCHIVE=", console.getvalue())
             self.assertFalse((folder / "result.json").exists())
             with (folder / "play.log.err").open("a") as log:
                 log.write("benchmark: manual finished\ntitle: ending (suspended)\n")
@@ -146,11 +179,13 @@ class ReplayTest(unittest.TestCase):
                 mock.patch.object(bench, "progression", return_value={"failures": []}), \
                 mock.patch.object(bench, "measure", return_value=metrics):
             self.launch()
-        self.assertEqual(console.getvalue().count("BILAN DU PROLOGUE"), 1)
-        for label in ("FPS moyens", "1% low", "0.1% low", "0.01% low", "12.50 FPS",
-                      "VRAM", "CPU", "GPU", "RAM du jeu"):
+        self.assertEqual(console.getvalue().count("PROLOGUE RESULTS"), 1)
+        for label in ("Average rendered FPS", "1% low", "0.1% low", "0.01% low", "12.50 FPS  (1 frame)",
+                      "VRAM", "CPU", "GPU", "Game RAM", "Coverage 99.00%", "unavailable",
+                      "Frame time", "Long intervals", "controller readings verified"):
             self.assertIn(label, console.getvalue())
         report, = self.base.glob("runs/*/result.json")
+        self.assert_archive_marker(console, report)
         self.assertTrue(json.loads(report.read_bytes())["automatic_shutdown"])
 
     def test_failed_mission_never_scores_even_with_perfect_inputs(self):
@@ -176,24 +211,24 @@ class ReplayTest(unittest.TestCase):
             return bench.replay_map(self.root, raw, expected, [expected[i] for i in indices])[0]
         self.assertEqual(replay()["failures"], [])
         indices.append(bench.HANDOFF)
-        with self.assertRaisesRegex(ValueError, "Correspondance"):
+        with self.assertRaisesRegex(ValueError, "tick mapping"):
             replay()
         indices.pop()
         indices[20316] = 20314
-        with self.assertRaisesRegex(ValueError, "Transition"):
+        with self.assertRaisesRegex(ValueError, "controller transition"):
             replay()
         indices[20316] = 20315
         replay()
         late = [expected[i] + (800000 if i >= 20589 else 0) for i in indices]
-        self.assertIn("duree de visee LT hors tolerance", bench.replay_map(
+        self.assertIn("LT aim duration outside tolerance", bench.replay_map(
             self.root, raw, expected, late)[0]["failures"])
         stuck = [expected[i] + (90_000_000 if i >= 20000 else 0) for i in indices]
-        self.assertIn("progression decalee avant 20315", bench.replay_map(
+        self.assertIn("progression drift before tick 20315", bench.replay_map(
             self.root, raw, expected, stuck)[0]["failures"])
 
     def test_old_automatic_shutdown_build_is_rejected(self):
         self.exe.write_bytes(b"benchmark: replay loaded ticks=, benchmark: timing loaded")
-        with mock.patch.object(bench, "execute") as game, self.assertRaisesRegex(ValueError, "bateau"):
+        with mock.patch.object(bench, "execute") as game, self.assertRaisesRegex(ValueError, "boat"):
             self.launch()
         game.assert_not_called()
 
@@ -257,10 +292,14 @@ class ReplayTest(unittest.TestCase):
 
     def test_check_does_not_execute(self):
         self.args.check = True
-        with mock.patch.object(bench.subprocess, "run") as process:
+        console = io.StringIO()
+        with redirect_stdout(console), mock.patch.object(bench.subprocess, "run") as process:
             self.launch()
             self.assertNotIn("--execute", process.call_args.args[0])
         self.assertFalse(list(self.base.rglob("result.json")))
+        log, = self.base.glob("runs/*/check.log")
+        self.assert_archive_marker(console, log)
+        self.assertIn("Setup verified without starting the game.", console.getvalue())
 
     def test_interrupted_replay_archived_before_fresh_start(self):
         active = self.base / "active"
@@ -285,7 +324,7 @@ class ReplayTest(unittest.TestCase):
                     self.launch()
                 path.write_bytes(original)
             self.route.write_bytes(original.replace(b"12587,", b"12586,", 1))
-            with self.assertRaisesRegex(ValueError, "differe"):
+            with self.assertRaisesRegex(ValueError, "differs"):
                 self.launch()
             self.route.unlink()
             with self.assertRaises(FileNotFoundError):
@@ -299,14 +338,14 @@ class ReplayTest(unittest.TestCase):
                 out.seek(8)
                 out.write(b"\x04")
             return session
-        with mock.patch.object(bench, "execute", mismatch), self.assertRaisesRegex(ValueError, "different"):
+        with mock.patch.object(bench, "execute", mismatch), self.assertRaisesRegex(ValueError, "Input mismatch"):
             self.launch()
         self.assertFalse(list(self.base.rglob("result.json")))
 
     def test_concurrent_launch_is_rejected(self):
-        with bench.capture_lock(self.base), self.assertRaisesRegex(ValueError, "deja actif"):
+        with bench.capture_lock(self.base), self.assertRaisesRegex(ValueError, "already running"):
             self.launch()
-        with mock.patch.object(bench, "game_running", return_value=True), self.assertRaisesRegex(ValueError, "actif"):
+        with mock.patch.object(bench, "game_running", return_value=True), self.assertRaisesRegex(ValueError, "still running"):
             self.launch()
 
     def test_reject_corruption_or_mismatched_timestamps(self):
@@ -340,7 +379,7 @@ class ReplayTest(unittest.TestCase):
     def test_missing_replay_marker_prevents_menu_auto_start(self):
         (self.root / "play.log.err").write_text("benchmark: ready\npipelines: the title gets its input\n")
         with mock.patch.object(bench_session.time, "monotonic", side_effect=[0, 2, 5]), \
-                mock.patch.object(bench_session.time, "sleep"), self.assertRaisesRegex(ValueError, "chargement"):
+                mock.patch.object(bench_session.time, "sleep"), self.assertRaisesRegex(ValueError, "loading"):
             bench_session._watch(mock.Mock(**{"poll.return_value": None}), self.root, 36842)
         self.assertFalse((self.root / "go").exists())
 

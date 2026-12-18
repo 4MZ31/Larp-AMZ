@@ -34,13 +34,13 @@ impl Ini {
         let (bytes, exists) = match fs::read(&path) {
             Ok(data) => (data, true),
             Err(e) if e.kind() == ErrorKind::NotFound => (Vec::new(), false),
-            Err(e) => return Err(e).with_context(|| format!("Lecture de {}", path.display())),
+            Err(e) => return Err(e).with_context(|| format!("Cannot read {}", path.display())),
         };
         let (text, encoding) =
             if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
                 ensure!(
                     bytes.len() % 2 == 0,
-                    "Fichier UTF-16 incomplet, {}",
+                    "Incomplete UTF-16 file ({})",
                     path.display()
                 );
                 let le = bytes[0] == 0xff;
@@ -57,7 +57,7 @@ impl Ini {
                 )
             } else {
                 let mut text = String::from_utf8(bytes).with_context(|| {
-                    format!("Encodage inconnu, fichier inchangé ({})", path.display())
+                    format!("Unknown encoding. File left unchanged ({})", path.display())
                 })?;
                 let encoding = if text.starts_with('\u{feff}') {
                     text.remove(0);
@@ -171,7 +171,7 @@ impl Ini {
                 })
                 .collect(),
         };
-        replace(&self.path, &data).with_context(|| format!("Écriture de {}", self.path.display()))
+        replace(&self.path, &data).with_context(|| format!("Cannot write {}", self.path.display()))
     }
 }
 

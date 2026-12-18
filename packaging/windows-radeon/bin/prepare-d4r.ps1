@@ -17,7 +17,7 @@ if (-not (Test-Path -LiteralPath $runtime)) {
     if ($LASTEXITCODE -ne 0) { throw 'Failed to extract d4r.' }
     $staged = Join-Path $work 'd4r'
     Copy-Item -LiteralPath (Join-Path $work 'install.ps1') -Destination $staged -Force
-    Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'profils\d4r.ini') -Destination (Join-Path $staged 'd4r.ini') -Force
+    Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'profiles\d4r.ini') -Destination (Join-Path $staged 'd4r.ini') -Force
     [IO.Directory]::Move($staged, $runtime)
     Remove-Item -LiteralPath $archive
 }

@@ -55,12 +55,12 @@ def reference(path):
     with path.open(encoding="ascii", newline="") as stream:
         rows = csv.reader(stream)
         if next(rows, []) != "tick,buttons,lt,rt,lx,ly,rx,ry".split(","):
-            raise ValueError("Format du prologue incorrect.")
+            raise ValueError("Invalid prologue format.")
         for row in rows:
             tick, buttons, *axes = row
             i = int(tick)
             if not last < i < TICKS or (last == -1 and i != 0) or len(axes) != 6:
-                raise ValueError("Chronologie du prologue incorrecte.")
+                raise ValueError("Invalid prologue timeline.")
             if previous is not None:
                 data.extend(previous * (i - last))
             previous = struct.pack("<I6f", int(buttons), *map(float, axes))
@@ -68,7 +68,7 @@ def reference(path):
     if previous is not None:
         data.extend(previous * (TICKS - last))
     if hashlib.sha256(data).hexdigest() != INPUTS_SHA256:
-        raise ValueError("Le prologue differe de la prise originale.")
+        raise ValueError("The prologue differs from the original recording.")
     return data
 
 
@@ -77,10 +77,10 @@ def timeline(path):
     intervals = [int(us) for line in path.read_text(encoding="ascii").splitlines()
                  for us in line.split(",")]
     if len(intervals) != TICKS:
-        raise ValueError("Chronologie incomplete.")
+        raise ValueError("Incomplete timeline.")
     packed = struct.pack(f"<{TICKS}I", *intervals)
     if hashlib.sha256(packed).hexdigest() != TIMING_SHA256:
-        raise ValueError("Chronologie differente de la prise originale.")
+        raise ValueError("The timeline differs from the original recording.")
     return packed, list(itertools.accumulate(intervals))
 
 
@@ -118,11 +118,11 @@ def replay_map(folder, reference_bytes, expected, times):
     """Audit the published readings against the untouched, time-indexed source."""
     with (folder / "source.csv").open(encoding="ascii") as stream:
         if next(stream, "").strip() != "source_tick":
-            raise ValueError("Correspondance des cycles absente.")
+            raise ValueError("Missing tick mapping.")
         indices = [int(line) for line in stream]
     if (len(indices) != len(times) or not indices or indices[0] != 0 or indices[-1] != HANDOFF - 1
             or any(b < a for a, b in zip(indices, indices[1:]))):
-        raise ValueError("Correspondance des cycles incomplete.")
+        raise ValueError("Incomplete tick mapping.")
     raw = (folder / "inputs.bin").read_bytes()
     seen = set(indices)
     previous = None
@@ -132,11 +132,11 @@ def replay_map(folder, reference_bytes, expected, times):
         # It must never lose a button edge, a trigger or a stick release.
         edges = buttons, lt > 0, rt > 0, bool(lx or ly), bool(rx or ry)
         if edges != previous and i not in seen:
-            raise ValueError(f"Transition de manette manquante au cycle source {i}.")
+            raise ValueError(f"Missing controller transition at source tick {i}.")
         previous = edges
     for i, source in enumerate(indices):
         if raw[8 + 28*i:36 + 28*i] != reference_bytes[8 + 28*source:36 + 28*source]:
-            raise ValueError(f"Les commandes appliquees different au cycle {i}. Resultat invalide.")
+            raise ValueError(f"Input mismatch at tick {i}. Invalid result.")
 
     def at(source):
         return times[bisect_left(indices, source)]
@@ -152,13 +152,13 @@ def replay_map(folder, reference_bytes, expected, times):
                         for i in range(start, end + 1))
         p99 = errors[len(errors) * 99 // 100]
         if p99 > 150_000 or errors[-1] > 500_000 or abs(elapsed - target) > 150_000:
-            failures.append(f"derive temporelle a partir de {start}")
+            failures.append(f"timing drift starting at tick {start}")
         phases.append(dict(first=start, release=end, expected_us=target, actual_us=elapsed,
                            p99_error_us=p99, max_error_us=errors[-1]))
     lt = at(20589) - at(20315)
     lt_target = expected[20589] - expected[20315]
     if abs(lt - lt_target) > 150_000:
-        failures.append("duree de visee LT hors tolerance")
+        failures.append("LT aim duration outside tolerance")
     # A late checkpoint can rescue the following inputs but cannot turn
     # minutes spent stuck in a room into a comparable performance sample.
     neutral = []
@@ -167,7 +167,7 @@ def replay_map(folder, reference_bytes, expected, times):
         elapsed = at(end) - at(start)
         neutral.append(dict(first=start, expected_us=target, actual_us=elapsed))
         if abs(elapsed - target) > target // 10:
-            failures.append(f"progression decalee avant {end}")
+            failures.append(f"progression drift before tick {end}")
     timing = dict(mode="recorded_time", phases=phases, lt_us=lt, lt_expected_us=lt_target,
                   neutral=neutral, repeated=len(indices) - len(seen),
                   omitted=HANDOFF - len(seen), failures=failures)
@@ -203,7 +203,7 @@ def capture_lock(base):
                 import fcntl
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
-            raise ValueError("Un benchmark est deja actif.") from error
+            raise ValueError("A benchmark is already running.") from error
         yield
 
 
@@ -221,7 +221,7 @@ def run(args, root=ROOT, base=None):
     base = base or root / "benchmarks"
     with capture_lock(base):
         if game_running():
-            raise ValueError("Larp est encore actif. Attendez sa fermeture avant de relancer.")
+            raise ValueError("Larp is still running. Wait for it to close before trying again.")
         replay(args, root, base)
 
 
@@ -230,17 +230,17 @@ def replay(args, root, base):
     binary = exe.read_bytes()
     if any(marker not in binary for marker in (b"benchmark: replay loaded ticks=",
             b"benchmark: timing loaded", b"benchmark: handoff", b"benchmark: manual finished")):
-        raise ValueError("Ce build ne rend pas la main au joueur au debut du bateau.")
+        raise ValueError("This build cannot return control to the player at the boat.")
     fingerprint = hashlib.sha256(binary).hexdigest()
     del binary
     title = Path((root / "game-dir.txt").read_text(encoding="utf-8-sig").splitlines()[0].strip())
     title = (title / "game_scarlett_master.exe").resolve(strict=True)
     if sha(title) != TITLE_SHA256:
-        raise ValueError("Version du jeu incompatible avec le prologue enregistre.")
+        raise ValueError("This game version is incompatible with the recorded prologue.")
     inputs = reference(root / "bin/prologue.csv")
     settings = (root / "bin/benchmark.ini").read_bytes().replace(b"\r\n", b"\n")
     if hashlib.sha256(settings).hexdigest() != SETTINGS_SHA256:
-        raise ValueError("Le profil du benchmark a ete modifie.")
+        raise ValueError("The benchmark profile has been modified.")
     # These paths are part of the warm pipeline manifest identity. Keep the
     # names stable, but archive the entire contents before any subsequent run.
     work = base / "active"
@@ -251,7 +251,7 @@ def replay(args, root, base):
         if (not stat.S_ISDIR(info.st_mode)
                 or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
                 or (work / "mode.txt").read_bytes() != b"replay"):
-            raise ValueError(f"Dossier de session non reconnu - {work}")
+            raise ValueError(f"Unrecognized session folder - {work}")
         work.rename(archive.with_name(archive.name + "-interrupted"))
     work.mkdir()
     try:
@@ -265,7 +265,9 @@ def replay(args, root, base):
             raise
     finally:
         work.rename(archive)
-        print(f"Dossier du benchmark - {archive}")
+        print(f"Benchmark folder - {archive}")
+        # Identify this exact run even if scoring failed or a previous run was interrupted.
+        print(f"LARP_BENCH_ARCHIVE={archive.name}", flush=True)
 
 
 def benchmark(args, root, base, work, exe, title, fingerprint, inputs, settings):
@@ -274,24 +276,24 @@ def benchmark(args, root, base, work, exe, title, fingerprint, inputs, settings)
     fresh.mkdir(parents=True)
     (fresh / "settings.ini").write_bytes(settings)
     if snapshot(fresh) != {"settings.ini": SETTINGS_SHA256}:
-        raise ValueError("Le profil de depart doit etre vierge.")
+        raise ValueError("The benchmark requires a fresh player profile.")
     (work / "replay.bin").write_bytes(inputs)
     (work / "timeline.bin").write_bytes(packed)
     if sha(work / "replay.bin") != INPUTS_SHA256 or sha(work / "timeline.bin") != TIMING_SHA256:
-        raise ValueError("Copie du trajet incomplete.")
+        raise ValueError("Incomplete copy of the replay data.")
     env = environment(root, base / "cache", work)
     env["LARP_FRAME_RATE"] = "60"
     profile = "series-s" if args.series_s else "series-x"
     command = [str(exe), "run", str(title), "--console", profile]
     if args.stream_budget != "default":
         command.extend(["--stream-budget", args.stream_budget])
-    print(f"{profile} - profil vierge, chronologie verifiee ({TICKS} cycles source).")
+    print(f"{profile} - Fresh profile, timeline verified ({TICKS} source ticks).")
     if args.check:
         with (work / "check.log").open("xb") as out:
             subprocess.run(command, cwd=root, env=env, stdout=out, stderr=out, check=True)
-        print("Chargement verifie sans execution du jeu.")
+        print("Setup verified without starting the game.")
         return
-    print("Prologue automatique. Au bateau, reprenez la manette pour les trois colis (3 min 05 s).")
+    print("Automated prologue. Take control at the boat and collect three packages (3 min 05 s).")
     with execute(command + ["--execute", "--", "-skipToIIS"], root, work, env, TICKS):
         result = report(work, args, profile, fingerprint, inputs, expected, env)
     # The controller is manual after handoff. Print only once the game has exited.
@@ -300,9 +302,9 @@ def benchmark(args, root, base, work, exe, title, fingerprint, inputs, settings)
                                     and "title: ending (suspended)" in log)
     save(work / "result.json", result)
     if not result["automatic_shutdown"]:
-        print("Fermeture automatique non confirmee. Seul le prologue a ete mesure.")
+        print("Automatic shutdown not confirmed. Only the prologue was measured.")
     if not result["comparable"]:
-        raise ValueError(f"Mesure FPS indisponible - {result['performance']['reason']}")
+        raise ValueError(f"FPS unavailable - {result['performance']['reason']}")
     print(summary(result))
 
 
@@ -327,25 +329,26 @@ def report(work, args, profile, fingerprint, inputs, expected, env):
 
 def summary(result):
     p = result["performance"]
-    lines = ["", "=" * 65, f"  BILAN DU PROLOGUE  |  {result['console'].upper()}  |  Bateau exclu",
+    lines = ["", "=" * 65, f"  PROLOGUE RESULTS  |  {result['console'].upper()}  |  Boat excluded",
              "=" * 65,
-             f"  {p['frames']} images en {p['seconds']:.2f} s mesurees  |  Couverture {p['coverage_pct']:.2f} %",
-             f"  FPS moyens rendus     {p['rendered_fps']:.2f}"]
+             f"  {p['frames']} frames in {p['seconds']:.2f} s  |  Coverage {p['coverage_pct']:.2f}%",
+             f"  Average rendered FPS  {p['rendered_fps']:.2f}"]
     for label in ("1%", "0.1%", "0.01%"):
         low = p["lows"].get(label)
-        value = f"{low['fps']:.2f} FPS  ({low['frames']} images)" if low else "indisponible"
+        unit = "frame" if low and low["frames"] == 1 else "frames"
+        value = f"{low['fps']:.2f} FPS  ({low['frames']} {unit})" if low else "unavailable"
         lines.append(f"  {label + ' low':<22}{value}")
-    lines.extend([f"  Temps par image       moyenne {p['mean_ms']:.2f} ms  |  pic {p['max_ms']:.2f} ms",
-                  f"  Intervalles longs     >=50 ms {p['ge50']}  |  >=100 ms {p['ge100']}  |  >=500 ms {p['ge500']}",
-                  "-" * 65, "  Ressources relevees        Moyenne            Pic"])
-    for key, name, unit in (("cpu_process_pct", "CPU du jeu", "%"), ("gpu_busy_pct", "Activite GPU", "%"),
-                            ("vram_local_mib", "VRAM locale du jeu", "Mio"),
-                            ("ram_working_set_mib", "RAM du jeu", "Mio")):
+    lines.extend([f"  Frame time            Mean {p['mean_ms']:.2f} ms  |  Peak {p['max_ms']:.2f} ms",
+                  f"  Long intervals        >=50 ms {p['ge50']}  |  >=100 ms {p['ge100']}  |  >=500 ms {p['ge500']}",
+                  "-" * 65, "  Resource usage            Average            Peak"])
+    for key, name, unit in (("cpu_process_pct", "Game CPU", "%"), ("gpu_busy_pct", "GPU activity", "%"),
+                            ("vram_local_mib", "Local game VRAM", "MiB"),
+                            ("ram_working_set_mib", "Game RAM", "MiB")):
         sample = p["resources"][key]
         value = (f"{sample['mean']:>11.1f} {unit:<4}  {sample['peak']:>10.1f} {unit}"
-                 if sample else "   indisponible")
+                 if sample else "   unavailable")
         lines.append(f"  {name:<22}{value}")
-    lines.extend(["=" * 65, f"  {result['ticks']} lectures de manette verifiees. Rapport dans result.json."])
+    lines.extend(["=" * 65, f"  {result['ticks']} controller readings verified. See result.json."])
     return "\n".join(lines)
 
 
@@ -362,5 +365,5 @@ if __name__ == "__main__":
         run(arguments())
     except (OSError, ValueError, KeyError, IndexError, OverflowError, csv.Error,
             struct.error, subprocess.SubprocessError) as error:
-        print(f"Benchmark interrompu - {error}", file=sys.stderr)
+        print(f"Benchmark stopped - {error}", file=sys.stderr)
         sys.exit(1)

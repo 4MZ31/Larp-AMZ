@@ -1,4 +1,5 @@
 use crate::{
+    benchmark,
     hardware::Hardware,
     native,
     profiles::{self, Profiles},
@@ -34,6 +35,7 @@ pub enum Task {
     Rebuild,
     Discover(bool),
     Install,
+    Benchmark(benchmark::Mode),
 }
 impl Task {
     pub fn preparation(self) -> bool {
@@ -103,15 +105,15 @@ impl Progress {
     }
     pub fn label(&self) -> &str {
         match self.phase.as_str() {
-            "scan" => "Lecture du catalogue",
-            "build" => "Préparation des pipelines",
-            "flush" => "Écriture des caches",
-            "done" if self.missing != 0 => "Préparation partielle",
-            "done" => "Catalogue traité",
-            "empty" => "Catalogue vide",
-            "cancelled" => "Préparation interrompue",
-            "bootstrap" => "Découverte au démarrage du jeu",
-            _ => "Vérification des fichiers",
+            "scan" => "Reading the catalog",
+            "build" => "Preparing pipelines",
+            "flush" => "Writing cache files",
+            "done" if self.missing != 0 => "Preparation incomplete",
+            "done" => "Catalog processed",
+            "empty" => "Empty catalog",
+            "cancelled" => "Preparation canceled",
+            "bootstrap" => "Discovering pipelines at game startup",
+            _ => "Checking files",
         }
     }
 }
@@ -122,6 +124,8 @@ pub enum Event {
     Import(Values),
     Applied(Box<Profiles>),
     Update(Progress),
+    BenchStatus(String),
+    BenchResult(Box<benchmark::Report>),
     Started,
     Exited(Values),
     End(Result<String>),
@@ -237,13 +241,10 @@ impl Worker {
         }
         let status = child.wait()?;
         self.stop.pipe.lock().unwrap().take();
-        ensure!(
-            status.success(),
-            "Échec du moteur ({status}). Consultez {log}"
-        );
+        ensure!(status.success(), "Engine failed ({status}). See {log}");
         ensure!(
             matches!(last.phase.as_str(), "cancelled" | "done" | "empty"),
-            "Fin de préparation non confirmée. Consultez {log}"
+            "Could not confirm completion. See {log}"
         );
         Ok(last)
     }
@@ -263,11 +264,11 @@ impl Worker {
                         // Windows PowerShell 5 detects UTF-8 by its BOM in the fallback scripts.
                         &format!(
                             "\u{feff}{}\r\n",
-                            path.to_str().context("Dossier incompatible")?
+                            path.to_str().context("Unsupported folder path")?
                         ),
                     )?;
                     self.send(Event::Folder(path));
-                    return Ok("Dossier du jeu vérifié".into());
+                    return Ok("Game folder verified".into());
                 }
                 return Ok(String::new());
             }
@@ -275,23 +276,23 @@ impl Worker {
                 if let Some(path) = native::choose(false)? {
                     ensure!(
                         path.metadata()?.len() <= 128 * 1024,
-                        "Profil trop volumineux"
+                        "Profile exceeds 128 KiB"
                     );
                     self.send(Event::Import(profiles::decode(&fs::read_to_string(path)?)?));
-                    return Ok("Profil importé".into());
+                    return Ok("Profile imported".into());
                 }
                 return Ok(String::new());
             }
             Task::Check => {
                 runtime::check(root, &self.game)?;
                 self.send(Event::Hardware(Hardware::detect(root)));
-                return Ok("Fichiers requis trouvés · matériel actualisé".into());
+                return Ok("Required files found · Hardware refreshed".into());
             }
             _ => {}
         }
         ensure!(
             !native::running(root)?,
-            "Le moteur est déjà ouvert dans cette installation"
+            "The engine is already running in this installation"
         );
         if task == Task::Install {
             fs::create_dir_all(root.join("logs"))?;
@@ -303,37 +304,45 @@ impl Worker {
             self.send(Event::Hardware(Hardware::detect(root)));
             ensure!(
                 status.success(),
-                "Échec de d4r. Consultez logs/d4r-install.log"
+                "d4r setup failed. See logs/d4r-install.log"
             );
-            return Ok("Préparation de d4r terminée".into());
+            return Ok("d4r setup complete".into());
         }
         runtime::check(root, &self.game)?;
+        // A benchmark must never apply a profile to the player's F10 files.
+        if let Task::Benchmark(mode) = task {
+            let result = benchmark::run(root, &self.p, mode, |line| {
+                self.send(Event::BenchStatus(line));
+            })?;
+            if let Some(report) = result {
+                self.send(Event::BenchResult(Box::new(report)));
+                return Ok("Benchmark complete · Prologue results ready".into());
+            }
+            return Ok("Setup verified · The game was not started".into());
+        }
         self.p.merge(settings::load(root)?);
         self.p.apply(root)?;
         self.send(Event::Applied(Box::new(self.p.clone())));
         if task == Task::Apply {
-            return Ok("Configuration appliquée à F10".into());
+            return Ok("F10 settings updated".into());
         }
         if task.preparation() {
             let last = self.prepare(task, matches!(task, Task::Discover(_)))?;
             if self.stop.requested() || last.phase == "cancelled" {
-                return Ok("Préparation arrêtée · reprise disponible".into());
+                return Ok("Preparation stopped · You can resume later".into());
             }
             if !matches!(task, Task::PreparePlay | Task::Discover(true)) || !last.ready() {
                 return Ok(if last.missing > 0 {
-                    format!(
-                        "{} éléments non confirmés · consultez les journaux",
-                        last.missing
-                    )
+                    format!("Unverified items: {} · Check the logs", last.missing)
                 } else if task == Task::Verify && last.phase == "done" {
-                    "Vérification terminée".into()
+                    "Verification complete".into()
                 } else {
                     last.label().into()
                 });
             }
         }
         if self.stop.requested() {
-            return Ok("Lancement annulé".into());
+            return Ok("Launch canceled".into());
         }
         let mut child = runtime::play(root, &self.game, self.p.series_s, &self.p.values)?;
         self.send(Event::Started);
@@ -343,16 +352,16 @@ impl Worker {
         }
         ensure!(
             status.success(),
-            "Arrêt du jeu ({status}). Consultez play.log"
+            "Game exited with an error ({status}). See play.log"
         );
         self.send(Event::Exited(settings::load(root)?));
-        Ok("Session terminée".into())
+        Ok("Session ended".into())
     }
 }
 
 pub fn open_folder(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
-    let windows = std::env::var_os("SystemRoot").context("Dossier Windows inconnu")?;
+    let windows = std::env::var_os("SystemRoot").context("Windows folder not found")?;
     Command::new(PathBuf::from(windows).join("explorer.exe"))
         .arg(path)
         .spawn()?;

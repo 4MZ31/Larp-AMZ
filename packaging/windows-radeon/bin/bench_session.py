@@ -79,7 +79,7 @@ class _Menu:
         temporary.replace(self.folder / "menu-next")
         self.previous = None
         self.awaiting = True
-        print(f"Menu {self.sequence} - {steps} impulsion(s) vers le bas puis A ({draws} draws/frame).")
+        print(f"Menu {self.sequence} - Down x{steps}, then A ({draws} draws/frame).")
 
 
 def scene_time(samples):
@@ -128,9 +128,9 @@ class _Anchors:
         ack = re.search(r"benchmark: anchor (\d+) source_us=(\d+)", line)
         if ack:
             if int(ack[1]) != self.accepted + 1 or self.sent != int(ack[1]):
-                raise ValueError("Recalage hors sequence.")
+                raise ValueError("Synchronization point out of sequence.")
             self.accepted = self.sent
-            print(f"Repere {self.accepted}/3 confirme.")
+            print(f"Checkpoint {self.accepted}/3 confirmed.")
         if self.sent != 1 or self.accepted != 1 or self.progress < 16800:
             return
         match = re.search(r"larp_gpu::host: .* (\d+) draws/frame;", line)
@@ -197,7 +197,7 @@ def _watch(proc, folder, ticks):
                     anchors = _Anchors(folder)
                     # A cold cache can still require the second shader batch.
                     deadline = now + 900
-                    print("Prologue en cours. La mesure s'arrete au bateau.")
+                    print("Prologue in progress. Scoring stops at the boat.")
                 progress = re.search(r"benchmark: progress ticks=(\d+)", line)
                 if progress:
                     deadline = now + 300
@@ -205,7 +205,7 @@ def _watch(proc, folder, ticks):
                         anchors.progress = int(progress[1])
                     print(f"Prologue {int(progress[1]) / HANDOFF:.0%}", end="\r", flush=True)
                     if 30600 <= int(progress[1]) < 31200:
-                        print("Preparez la manette, le bateau arrive dans environ 20 secondes.")
+                        print("Get your controller ready. You will take over in about 20 seconds.")
                 if "title: constraining then suspending (benchmark)" in line:
                     deadline = now + 90
                 if navigation is not None:
@@ -216,18 +216,18 @@ def _watch(proc, folder, ticks):
                 anchors.scan(now)
             if not go and menu is not None and now >= menu + 3:
                 if not (ready and loaded):
-                    raise ValueError("Le moteur n'a pas confirme le chargement du trajet.")
+                    raise ValueError("The engine did not confirm loading the route.")
                 (folder / "go").touch(exist_ok=False)
                 go = True
                 navigation = _Menu(folder)
-                print("Confirmation automatique du menu.")
+                print("Confirming the menu automatically.")
             if now > deadline:
                 if navigation is not None:
-                    raise ValueError(f"Menu bloque avant le cycle zero ({navigation.sequence} sequences). "
-                                     "Aucun resultat. Consultez play.log.err.")
+                    raise ValueError(f"Stuck in the menu before tick zero ({navigation.sequence} attempts). "
+                                     "No score. See play.log.err.")
                 if anchors is not None and anchors.accepted < 3:
-                    raise ValueError(f"Repere {anchors.accepted + 1}/3 absent. Trajet non comparable.")
-                raise ValueError("Delai depasse. Consultez play.log.err.")
+                    raise ValueError(f"Checkpoint {anchors.accepted + 1}/3 missing. Run not comparable.")
+                raise ValueError("Benchmark timed out. See play.log.err.")
             time.sleep(0.05)
 
 
@@ -247,7 +247,7 @@ def _confirm_trace(proc, folder, ticks):
             or re.findall(r"benchmark: anchor (\d+) source_us=", log) != ["1", "2", "3"]
             or not log.index("benchmark: started") < log.index("benchmark: handoff")
             < log.index("benchmark: complete ticks=")):
-        raise ValueError("Rejeu incomplet. Consultez play.log.err.")
+        raise ValueError("Incomplete replay. See play.log.err.")
 
 
 @contextmanager
@@ -262,8 +262,8 @@ def execute(command, cwd: Path, folder: Path, env, ticks):
                 log = (folder / "play.log.err").read_text(encoding="utf-8", errors="replace")
                 manual = "benchmark: handoff" in log
                 if not manual:
-                    raise ValueError(f"Jeu ferme avant le bateau (exit {proc.returncode}).")
-            print("Prologue 100 % - A vous de jouer ! Trois colis. Fermeture automatique dans 3 min 05 s.",
+                    raise ValueError(f"Game closed before the boat (exit {proc.returncode}).")
+            print("Prologue 100% - Take control and collect three packages. Game closes in 3 min 05 s.",
                   flush=True)
             _confirm_trace(proc, folder, ticks)
             yield  # Freeze the prologue before the player can overwrite the saves.

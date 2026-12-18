@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Result, ensure};
-use larp_core::i18n;
 use larp_game::settings::{Page, SETTINGS, Setting};
 
 use extra::{EXTRA, Store};
@@ -36,7 +35,8 @@ fn settings() -> impl Iterator<Item = &'static Setting> {
 }
 
 pub fn catalog() -> Vec<Field> {
-    i18n::set_language(Some("fr"));
+    // The launcher always uses the English definitions. The language setting
+    // controls the in-game overlay independently of the launcher and OS.
     let rows = settings().map(|s| {
         let page = match s.key {
             "resolution" | "frame_rate" | "hud_scale" | "hud_placement" | "gamma" | "exposure"
@@ -51,23 +51,15 @@ pub fn catalog() -> Vec<Field> {
             "first_person" | "language" => 8,
             _ => 2,
         };
-        let lookup = |suffix: &str, fallback: &str| {
-            i18n::lookup(&format!("setting.{}.{suffix}", s.key))
-                .unwrap_or(fallback)
-                .to_owned()
-        };
         Field {
             key: s.key,
             label: match s.key {
-                "volumetrics_quality" => "Effets volumétriques".into(),
-                "neural_rendering" => "Rendu neuronal RedDuke".into(),
-                _ => lookup("label", s.label),
-            },
-            about: if s.key == "volumetrics_quality" {
-                "Qualité du brouillard et des faisceaux de lumière".into()
-            } else {
-                lookup("about", s.about)
-            },
+                "language" => "In-game menu language",
+                "neural_rendering" => "RedDuke neural rendering",
+                _ => s.label,
+            }
+            .to_owned(),
+            about: s.about.to_owned(),
             choices: std::iter::once("default".to_owned())
                 .chain(s.choices.iter().map(|c| c.text.to_owned()))
                 .collect(),
@@ -143,7 +135,7 @@ pub fn validate(values: &Values) -> Result<()> {
             values
                 .get(s.key)
                 .is_some_and(|v| v == "default" || s.choices.iter().any(|c| c.text == v)),
-            "Réglage F10 manquant ou invalide ({})",
+            "Missing or invalid F10 setting ({})",
             s.key
         );
         count += 1;
@@ -153,14 +145,24 @@ pub fn validate(values: &Values) -> Result<()> {
             values
                 .get(key)
                 .is_some_and(|v| valid_extra(key, v, choices)),
-            "Réglage manquant ou invalide ({key})"
+            "Missing or invalid setting ({key})"
         );
     }
     ensure!(
         values.len() == count + EXTRA.len(),
-        "Profil contenant des réglages inconnus"
+        "Profile contains unknown settings"
     );
     Ok(())
+}
+
+/// The former language slot is no longer available. Migrate on read so
+/// saving the profile also replaces the old token in the engine's INI.
+pub(super) fn migrate_value<'a>(key: &str, value: &'a str) -> &'a str {
+    if key == "language" && (value.eq_ignore_ascii_case("fr") || value.parse::<f64>() == Ok(2.0)) {
+        "en"
+    } else {
+        value
+    }
 }
 
 /// Retain the engine's resolution aliases and numeric INI representation.
@@ -227,7 +229,7 @@ pub fn load(root: &Path) -> Result<Values> {
     };
     for (key, raw) in files.picture.entries() {
         if let Some(setting) = settings().find(|s| s.key == key)
-            && let Some(value) = parse(setting, raw)
+            && let Some(value) = parse(setting, migrate_value(key, raw))
         {
             values.insert(key.to_owned(), value.to_owned());
         }

@@ -1,7 +1,10 @@
 @echo off
 setlocal
-title Larp - Benchmark automatique du prologue
+title Larp - Automated prologue benchmark
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0bin\launch.ps1" -Benchmark %*
 set "rc=%errorlevel%"
-if "%~1"=="" pause
+if "%~1"=="" (
+    echo Press any key to close this window.
+    pause >nul
+)
 exit /b %rc%

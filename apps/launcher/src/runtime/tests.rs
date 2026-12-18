@@ -12,6 +12,10 @@ fn scratch(name: &str, test: impl FnOnce(&Path)) {
 fn all_catalogue_fields_roundtrip_and_reject_unknown_input() {
     scratch("catalogue", |dir| {
         let fields = settings::catalog();
+        let label = |key| fields.iter().find(|f| f.key == key).unwrap().label.as_str();
+        assert_eq!(label("resolution"), "Resolution");
+        assert_eq!(label("display_monitor"), "Monitor");
+        assert_eq!(label("language"), "In-game menu language");
         let mut v = settings::defaults();
         assert_eq!(v.len(), fields.len());
         assert_eq!(settings::load(dir).unwrap(), v);
@@ -44,6 +48,32 @@ fn all_catalogue_fields_roundtrip_and_reject_unknown_input() {
 }
 
 #[test]
+fn legacy_language_migrates_in_f10_and_imported_profiles() {
+    scratch("language", |dir| {
+        let data = dir.join("data").join(TITLE_ID);
+        fs::create_dir_all(&data).unwrap();
+        let path = data.join("settings.ini");
+        for token in ["fr", "FR", "2.0"] {
+            fs::write(&path, format!("[picture]\nlanguage = {token} ; note\n")).unwrap();
+            let values = settings::load(dir).unwrap();
+            assert_eq!(values["language"], "en");
+            let profile = crate::profiles::decode(&format!("language={token}\n")).unwrap();
+            assert_eq!(profile["language"], "en");
+            settings::save(dir, &values, false).unwrap();
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("language = en ; note")
+            );
+        }
+        assert_eq!(
+            crate::profiles::decode("language=de").unwrap()["language"],
+            "de"
+        );
+    });
+}
+
+#[test]
 fn settings_migration_preserves_f10_comments_aliases_and_saves() {
     scratch("migration", |dir| {
         let data = dir.join("data").join(TITLE_ID);
@@ -55,7 +85,7 @@ fn settings_migration_preserves_f10_comments_aliases_and_saves() {
         )
         .unwrap();
         let picture = data.join("settings.ini");
-        let original = "\u{feff}[picture]\r\nresolution = 1440p\r\nupscaler = 2\r\nframe_rate = default ; réglage\r\n[untested]\r\nlod_scale = 1.5\r\nfuture = yes\r\n";
+        let original = "\u{feff}[picture]\r\nresolution = 1440p\r\nupscaler = 2\r\nframe_rate = default ; setting\r\n[untested]\r\nlod_scale = 1.5\r\nfuture = yes\r\n";
         fs::write(&picture, original).unwrap();
         let menu = data.join("menu_style.ini");
         fs::write(&menu, "\u{feff}console = series-s # test\r\nstyle = new\r\ndisplay_mode = borderless ; note\r\n").unwrap();
@@ -102,7 +132,7 @@ fn settings_handles_both_utf16_encodings_and_rejects_truncation() {
                     .flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() })
                     .collect::<Vec<_>>()
             };
-            let orig = "\u{feff}; Écran\r\ndisplay_monitor = 1\r\nstream_budget = default\r\nframe_rate = 60\r\n";
+            let orig = "\u{feff}; Monitor №\r\ndisplay_monitor = 1\r\nstream_budget = default\r\nframe_rate = 60\r\n";
             fs::write(&ini, encode(orig)).unwrap();
             let mut values = settings::load(dir).unwrap();
             values.insert("display_monitor".into(), "3".into());
@@ -121,7 +151,7 @@ fn settings_handles_both_utf16_encodings_and_rejects_truncation() {
 #[test]
 fn series_commands_preserve_paths_budgets_and_bootstrap_isolation() {
     scratch("argv", |dir| {
-        let game = dir.join("Dossier été & jeux");
+        let game = dir.join("Games & media №1");
         fs::create_dir_all(game.join("data/ttdb/graphics")).unwrap();
         fs::create_dir_all(dir.join("bin/shader-replace")).unwrap();
         for file in ["bin/larp.exe", "bin/shader-replace/test.dxil"] {
@@ -193,7 +223,9 @@ fn series_commands_preserve_paths_budgets_and_bootstrap_isolation() {
                     .collect::<BTreeMap<_, _>>()
             };
             let vars = env(&play);
-            assert_eq!(vars, env(&prep));
+            let mut offline = env(&prep);
+            assert_eq!(offline.remove("LARP_LANGUAGE").as_deref(), Some("en"));
+            assert_eq!(vars, offline);
             let mut warm = env(&boot);
             assert_eq!(warm.remove("LARP_PRELOAD").as_deref(), Some("1"));
             assert_eq!(vars, warm);

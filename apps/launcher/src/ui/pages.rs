@@ -95,13 +95,13 @@ impl Launcher {
         {
             p.label().into()
         } else if p.phase == "done" {
-            format!("{} traités · {} non confirmés", p.done, p.missing)
+            format!("{} processed · {} unverified", p.done, p.missing)
         } else if p.phase == "cancelled" {
-            "Interrompu · reprendre".into()
+            "Paused · Resume".into()
         } else if self.cache_seen {
-            "Catalogue à vérifier".into()
+            "Check catalog".into()
         } else {
-            "Première préparation".into()
+            "First preparation".into()
         }
     }
     pub(super) fn home(&mut self, ui: &mut Ui) {
@@ -121,7 +121,7 @@ impl Launcher {
         ui.painter().text(
             pos2(x, y),
             Align2::LEFT_TOP,
-            format!("Profil  /  {}", self.p.name),
+            format!("Profile  /  {}", self.p.name),
             title(16.),
             PAPER,
         );
@@ -136,9 +136,9 @@ impl Launcher {
         let busy = self.job.is_some();
         let cy = y + 124.;
         let main = if configured {
-            "Jouer"
+            "Play"
         } else {
-            "Choisir le dossier du jeu"
+            "Choose game folder"
         };
         let a = Rect::from_min_size(pos2(x, cy), vec2(if configured { 124. } else { 232. }, 48.));
         let res = ui.interact(
@@ -158,7 +158,7 @@ impl Launcher {
                 ROSE
             },
         );
-        art::glyph(ui.painter(), a.left_center() + vec2(24., 0.), 10, INK);
+        art::glyph(ui.painter(), a.left_center() + vec2(24., 0.), 11, INK);
         ui.painter().text(
             a.center() + vec2(10., -1.),
             Align2::CENTER_CENTER,
@@ -189,13 +189,34 @@ impl Launcher {
             ui.painter().text(
                 b.center(),
                 Align2::CENTER_CENTER,
-                "Préparer et jouer",
+                "Prepare and play",
                 title(16.),
                 PAPER,
             );
             focus(ui, &res);
             if res.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 self.start(ui.ctx(), Task::PreparePlay);
+            }
+            let c = Rect::from_min_size(pos2(b.right() + 12., cy), vec2(140., 48.));
+            let res = ui.interact(c, Id::new("benchmark"), Sense::click());
+            ui.painter()
+                .rect_filled(c, 8, if res.hovered() { LINE } else { RAISED });
+            art::glyph(
+                ui.painter(),
+                c.left_center() + vec2(22., 0.),
+                BENCHMARK,
+                PAPER,
+            );
+            ui.painter().text(
+                c.center() + vec2(12., -1.),
+                Align2::CENTER_CENTER,
+                "Benchmark",
+                title(16.),
+                PAPER,
+            );
+            focus(ui, &res);
+            if res.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                self.page(BENCHMARK);
             }
         }
         Frame::new()
@@ -219,9 +240,9 @@ impl Launcher {
                 info(
                     ui,
                     if self.p.series_s {
-                        "Series S · budget de streaming du jeu de 3 977 Mo"
+                        "Series S · 3,977 MB game streaming budget"
                     } else {
-                        "Series X · budget de streaming du jeu de 6 236 Mo"
+                        "Series X · 6,236 MB game streaming budget"
                     },
                 );
                 ui.add_space(4.);
@@ -230,11 +251,11 @@ impl Launcher {
                 let scale = if v["upscaler_scale"] == "default" {
                     value(&v["upscaler_mode"])
                 } else {
-                    format!("{} %", v["upscaler_scale"])
+                    format!("{}%", v["upscaler_scale"])
                 };
                 let upscale = match v["upscaler"].as_str() {
-                    "off" => "Jeu · rendu interne".into(),
-                    "default" => "Automatique".into(),
+                    "off" => "Game renderer".into(),
+                    "default" => "Automatic".into(),
                     "dlss"
                         if self
                             .hw
@@ -259,21 +280,21 @@ impl Launcher {
                     .as_ref()
                     .map(|h| {
                         if h.gpu.is_empty() {
-                            "Détection à vérifier"
+                            "Check GPU detection"
                         } else {
                             h.gpu.as_str()
                         }
                     })
-                    .unwrap_or("Détection…")
+                    .unwrap_or("Detecting…")
                     .to_owned();
                 let cache = self.cache_status();
                 let rows = [
-                    ("Carte graphique", gpu, 9),
-                    ("Affichage", output, 1),
+                    ("Graphics card", gpu, 9),
+                    ("Display", output, 1),
                     ("Upscaling", upscale, 3),
                     ("Frame Generation", fg, 4),
-                    ("Shaders et pipelines", cache, 6),
-                    ("Profil actif", self.p.name.clone(), 7),
+                    ("Shaders and pipelines", cache, 6),
+                    ("Active profile", self.p.name.clone(), 7),
                 ];
                 for row in rows.chunks(2) {
                     ui.columns(2, |cols| {
@@ -319,9 +340,9 @@ impl Launcher {
             ui.painter().circle_filled(pos2(end, y), 5., ROSE);
             pair(
                 ui,
-                "Catalogue",
+                "Catalog",
                 &format!(
-                    "{} / {}   ·   {} restants",
+                    "{} / {}   ·   {} remaining",
                     p.done,
                     p.total,
                     p.total.saturating_sub(p.done)
@@ -332,31 +353,24 @@ impl Launcher {
             pair(
                 ui,
                 "Shaders",
-                &format!("{} traduits   ·   {} réutilisés", p.translated, p.hits),
+                &format!("{} translated   ·   {} reused", p.translated, p.hits),
             );
             pair(
                 ui,
                 "Pipelines",
-                &format!("{} compilés   ·   {} réutilisés", p.made, p.reused),
+                &format!("{} compiled   ·   {} reused", p.made, p.reused),
             );
-            pair(ui, "Non confirmés", &p.missing.to_string());
+            pair(ui, "Unverified", &p.missing.to_string());
             if p.amd_excluded != 0 {
-                pair(
-                    ui,
-                    "Exclus par la protection AMD",
-                    &p.amd_excluded.to_string(),
-                );
+                pair(ui, "AMD exclusions", &p.amd_excluded.to_string());
             }
-            pair(ui, "Temps écoulé", &clock(self.elapsed));
+            pair(ui, "Elapsed time", &clock(self.elapsed));
             if p.done > 0 && p.done < p.total && active.is_some() {
                 let secs = self.elapsed.as_secs_f64() * ((p.total - p.done) as f64 / p.done as f64);
                 pair(
                     ui,
-                    "Temps estimé",
-                    &format!(
-                        "≈ {} restants",
-                        clock(Duration::from_secs_f64(secs.min(864000.)))
-                    ),
+                    "Time left",
+                    &format!("≈ {}", clock(Duration::from_secs_f64(secs.min(864000.)))),
                 );
             }
         }
@@ -365,9 +379,9 @@ impl Launcher {
             if button(
                 ui,
                 if job.stop.requested() {
-                    "Arrêt en cours…"
+                    "Stopping…"
                 } else {
-                    "Annuler"
+                    "Cancel"
                 },
                 false,
             )
@@ -379,17 +393,17 @@ impl Launcher {
             ui.add_enabled_ui(self.job.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (t, label) in [
-                        (Task::PreparePlay, "Préparer et jouer"),
+                        (Task::PreparePlay, "Prepare and play"),
                         (
                             Task::Prepare,
                             if self.progress.phase == "cancelled" {
-                                "Reprendre"
+                                "Resume"
                             } else {
-                                "Précompiler"
+                                "Precompile"
                             },
                         ),
-                        (Task::Verify, "Vérifier"),
-                        (Task::Rebuild, "Reconstruire"),
+                        (Task::Verify, "Verify"),
+                        (Task::Rebuild, "Rebuild"),
                     ] {
                         if button(ui, label, t == Task::PreparePlay).clicked() {
                             if t == Task::Rebuild {
@@ -406,16 +420,16 @@ impl Launcher {
         rule(ui);
         info(
             ui,
-            "Sans catalogue, la découverte propose d’ouvrir le jeu jusqu’au menu. La vérification seule ne lance jamais le jeu.",
+            "With an empty catalog, discovery asks to run the game up to the menu. Verify never starts the game.",
         );
         info(
             ui,
-            "Les prochaines sessions enrichiront ce catalogue. Certains effets restent à compiler pendant la partie.",
+            "The catalog grows as you play. New effects may still need to compile during a session.",
         );
         if self.progress.missing > 0 {
             info(
                 ui,
-                "Vous pouvez utiliser Jouer depuis l’accueil pour laisser le moteur traiter les éléments restants à la demande.",
+                "Select Play on the Home screen to process any remaining items as needed.",
             );
         }
     }
@@ -430,7 +444,7 @@ impl Launcher {
         info(
             ui,
             format!(
-                "{series}   /   {}   ·   Les deux consoles conservent leurs propres réglages",
+                "{series}   /   {}   ·   Each console keeps its own settings",
                 self.p.name
             ),
         );
@@ -443,18 +457,18 @@ impl Launcher {
                 }
             });
             if let Some(i)=index{
-                info(ui,format!("Suggestion selon la VRAM dédiée · {}. Ces profils règlent le mode FSR, les textures, le flou et la génération d’images. La résolution est conservée.",profiles::PRESETS[i]));
+                info(ui,format!("Recommended for your VRAM · {}. Presets adjust FSR, textures, motion blur and frame generation while keeping the output resolution.",profiles::PRESETS[i]));
             }
             ui.add_space(8.);
             rule(ui);
-            heading(ui,"Mes profils");
+            heading(ui,"My profiles");
             ui.horizontal_wrapped(|ui|{
-                ui.add(TextEdit::singleline(&mut self.name).hint_text("Nom du profil").char_limit(40).desired_width(220.));
+                ui.add(TextEdit::singleline(&mut self.name).hint_text("Profile name").char_limit(40).desired_width(220.));
                 let name=self.name.trim().to_owned();
-                if button(ui,if self.p.saved.contains_key(&name){"Mettre à jour"}else{"Enregistrer"},false).clicked(){
+                if button(ui,if self.p.saved.contains_key(&name){"Update"}else{"Save"},false).clicked(){
                     if profiles::valid_name(&name){
                         self.p.saved.insert(name.clone(),self.p.values.clone());self.p.name=name;self.change();
-                    }else{self.fail("Choisissez un nom unique de 1 à 40 caractères, sans crochets ni signe égal".into());}
+                    }else{self.fail("Use a unique name of 1 to 40 characters without square brackets or equal signs.".into());}
                 }
             });
             for name in self.p.saved.keys().cloned().collect::<Vec<_>>(){
@@ -462,7 +476,7 @@ impl Launcher {
                     if button(ui,&name,false).clicked(){
                         self.p.values=self.p.saved[&name].clone();self.name=name.clone();self.p.name=name.clone();self.change();
                     }
-                    if ui.button("Supprimer").clicked(){
+                    if ui.button("Delete").clicked(){
                         self.p.saved.remove(&name);
                         if self.p.name==name{self.p.name=CUSTOM.into();}
                         self.change();
@@ -470,43 +484,43 @@ impl Launcher {
                 });
             }
             ui.horizontal_wrapped(|ui|{
-                if button(ui,"Importer",false).clicked(){self.start(ui.ctx(),Task::Import);}
-                if button(ui,"Exporter",false).clicked(){
+                if button(ui,"Import",false).clicked(){self.start(ui.ctx(),Task::Import);}
+                if button(ui,"Export",false).clicked(){
                     let folder=self.root.join("launcher");
                     let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
-                    let file=format!("profil-{stamp}.ini");
+                    let file=format!("profile-{stamp}.ini");
                     match profiles::atomic(&folder.join(&file),&profiles::encode(&self.p.values)){
-                        Ok(())=>{self.error=false;self.status=format!("Profil exporté dans launcher/{file}");}
-                        Err(e)=>self.fail(e.to_string()),
+                        Ok(())=>{self.error=false;self.status=format!("Profile saved to launcher/{file}");}
+                        Err(e)=>self.fail(crate::message(&e)),
                     }
                 }
-                if button(ui,"Ouvrir les profils",false).clicked(){self.folder("launcher");}
+                if button(ui,"Open profiles folder",false).clicked(){self.folder("launcher");}
             });
             rule(ui);
             ui.horizontal_wrapped(|ui|{
-                if button(ui,"Appliquer à F10",true).clicked(){self.start(ui.ctx(),Task::Apply);}
-                if button(ui,"Réinitialiser",false).clicked(){self.p.values=settings::defaults();self.p.name=CUSTOM.into();self.change();}
-                if ui.add_enabled(self.p.good.is_some(),Button::new("Dernière session réussie")).clicked(){
+                if button(ui,"Apply to F10",true).clicked(){self.start(ui.ctx(),Task::Apply);}
+                if button(ui,"Reset",false).clicked(){self.p.values=settings::defaults();self.p.name=CUSTOM.into();self.change();}
+                if ui.add_enabled(self.p.good.is_some(),Button::new("Last successful session")).clicked(){
                     let (series_s,v)=self.p.good.clone().unwrap();
                     if series_s!=self.p.series_s{self.p.switch();}
                     self.p.values=v;self.p.name=CUSTOM.into();self.change();
                 }
             });
-            if ui.checkbox(&mut self.p.close,"Fermer le launcher au démarrage du jeu").changed(){self.change();}
-            info(ui,"La dernière session est enregistrée après une sortie normale du jeu avec le launcher ouvert.");
+            if ui.checkbox(&mut self.p.close,"Close the launcher when the game starts").changed(){self.change();}
+            info(ui,"Keep the launcher open to save your settings when the game exits normally.");
         });
     }
 
     fn folder(&mut self, name: &str) {
         if let Err(e) = jobs::open_folder(&self.root.join(name)) {
-            self.fail(e.to_string());
+            self.fail(crate::message(&e));
         }
     }
     pub(super) fn diagnostics(&mut self, ui: &mut Ui) {
         info(
             ui,
             if self.game.as_os_str().is_empty() {
-                "Dossier du jeu à sélectionner".into()
+                "Choose a game folder first".into()
             } else {
                 self.game.display().to_string()
             },
@@ -514,9 +528,9 @@ impl Launcher {
         ui.add_enabled_ui(self.job.is_none(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (label, t) in [
-                    ("Dossier du jeu", Task::Folder),
-                    ("Vérifier les fichiers", Task::Check),
-                    ("Préparer d4r", Task::Install),
+                    ("Game folder", Task::Folder),
+                    ("Check files", Task::Check),
+                    ("Prepare d4r", Task::Install),
                 ] {
                     if button(ui, label, false).clicked() {
                         if t == Task::Install {
@@ -530,38 +544,38 @@ impl Launcher {
         });
         if let Some(h) = &self.hw {
             let mut rows = vec![
-                ("Système", h.os.clone()),
-                ("Processeur", h.cpu.clone()),
-                ("RAM", format!("{} Mio", h.ram)),
-                ("Carte graphique", h.gpu.clone()),
-                ("Pilote", h.driver.clone()),
-                ("VRAM dédiée", format!("{} Mio", h.vram)),
+                ("System", h.os.clone()),
+                ("Processor", h.cpu.clone()),
+                ("RAM", format!("{} MiB", h.ram)),
+                ("Graphics card", h.gpu.clone()),
+                ("Driver", h.driver.clone()),
+                ("Dedicated VRAM", format!("{} MiB", h.vram)),
                 (
-                    "Budget DXGI libre",
+                    "Free DXGI budget",
                     h.budget
-                        .map(|b| format!("{b} Mio pour ce processus"))
+                        .map(|b| format!("{b} MiB for this process"))
                         .unwrap_or_else(|| "—".into()),
                 ),
                 (
                     "DirectX 12",
                     h.problem.clone().unwrap_or_else(|| {
                         format!(
-                            "FL 12.0 · barrières avancées · DXR {}",
+                            "FL 12.0 · enhanced barriers · DXR {}",
                             h.dxr
                                 .map(|v| format!("{}.{}", v / 10, v % 10))
-                                .unwrap_or_else(|| "inconnu".into())
+                                .unwrap_or_else(|| "unknown".into())
                         )
                     }),
                 ),
             ];
             for s in &h.screens {
                 rows.push((
-                    "Écran",
+                    "Display",
                     format!("{} · {} · {} modes", s.id, s.current, s.modes.len()),
                 ));
             }
             for (name, version) in &h.installed {
-                rows.push((*name, version.clone().unwrap_or_else(|| "Absent".into())));
+                rows.push((*name, version.clone().unwrap_or_else(|| "Missing".into())));
             }
             self.report = format!(
                 "LARP AMZ {}\nConsole Series {}\n",
@@ -576,7 +590,7 @@ impl Launcher {
             for (k, v) in rows.iter().take(8) {
                 pair(ui, k, v);
             }
-            ui.collapsing("Moniteurs et modules installés", |ui| {
+            ui.collapsing("Monitors and installed components", |ui| {
                 for (k, v) in rows.iter().skip(8) {
                     pair(ui, k, v);
                 }
@@ -587,16 +601,16 @@ impl Launcher {
                         .map(|(w, h, hz)| format!("{w}×{h} {hz} Hz"))
                         .collect::<Vec<_>>()
                         .join("   ·   ");
-                    info(ui, format!("Écran {}   /   {modes}", s.id));
+                    info(ui, format!("Display {}   /   {modes}", s.id));
                 }
                 info(
                     ui,
-                    "La présence des modules ne garantit pas leur initialisation par le pilote.",
+                    "The driver may still be unable to initialize an installed component.",
                 );
             });
         }
         ui.horizontal_wrapped(|ui| {
-            if button(ui, "Journaux", false).clicked() {
+            if button(ui, "Open logs", false).clicked() {
                 self.folder(if self.p.values["dred"] == "on" {
                     "diagnostics"
                 } else if self.p.values["mip_precreate"] == "off" {
@@ -605,13 +619,13 @@ impl Launcher {
                     "logs"
                 });
             }
-            if button(ui, "Exporter le diagnostic", false).clicked() {
+            if button(ui, "Export diagnostics", false).clicked() {
                 match profiles::atomic(&self.root.join("launcher/diagnostic.txt"), &self.report) {
                     Ok(()) => {
                         self.error = false;
-                        self.status = "Rapport local · launcher/diagnostic.txt".into();
+                        self.status = "Local report · launcher/diagnostic.txt".into();
                     }
-                    Err(e) => self.fail(e.to_string()),
+                    Err(e) => self.fail(crate::message(&e)),
                 }
             }
         });
@@ -625,7 +639,7 @@ impl Launcher {
                 info(
                     ui,
                     format!(
-                        "Écran {} · {} · fréquence gérée par Windows",
+                        "Display {} · {} · Windows manages the refresh rate",
                         s.id, s.current
                     ),
                 );
@@ -634,7 +648,7 @@ impl Launcher {
         if self.page == 4 {
             info(
                 ui,
-                "FSR, Ditto et XeSS FG sont limités à 2×. La prise en charge finale dépend du pilote.",
+                "FSR, Ditto and XeSS FG support up to 2×. Availability depends on the driver.",
             );
         }
         if self.page == 3 {
@@ -642,25 +656,25 @@ impl Launcher {
                 info(
                     ui,
                     format!(
-                        "Rendu demandé · {w} × {h}   /   Sortie · {}",
+                        "Requested render size · {w} × {h}   /   Output · {}",
                         value(&self.p.values["resolution"])
                     ),
                 );
             }
             info(
                 ui,
-                "Le mode natif utilise la grille de sortie. L’option Jeu laisse le jeu gérer son propre rendu.",
+                "Native mode uses the output resolution. Select Game to let the game manage rendering.",
             );
         }
         if self.page == 2 {
             info(
                 ui,
-                "Les réglages signalés par « Essai » sont exposés par F10. Leur effet visuel reste à vérifier.",
+                "F10 also exposes experimental settings. Their visual effects may vary.",
             );
         }
         ui.add(
             TextEdit::singleline(&mut self.search)
-                .hint_text("Filtrer les réglages")
+                .hint_text("Filter settings")
                 .desired_width(264.),
         );
         let query = self.search.to_lowercase();
@@ -689,7 +703,7 @@ impl Launcher {
                         .collect();
                 }
                 let describe = |v: &str| match (k, v) {
-                    ("upscaler", "off") => "Jeu".into(),
+                    ("upscaler", "off") => "Game".into(),
                     ("upscaler", "dlss")
                         if self
                             .hw
@@ -701,12 +715,12 @@ impl Launcher {
                     (
                         "stretch" | "ds_triggers" | "ds_haptics" | "advisor" | "panel_small_detail",
                         "0",
-                    ) => "Désactivé".into(),
+                    ) => "Off".into(),
                     (
                         "stretch" | "ds_triggers" | "ds_haptics" | "advisor" | "panel_small_detail",
                         "1",
-                    ) => "Activé".into(),
-                    ("perf_overlay", "0") => "Masqué".into(),
+                    ) => "On".into(),
+                    ("perf_overlay", "0") => "Hidden".into(),
                     ("perf_overlay", "1") => "Visible".into(),
                     _ => value(v),
                 };
@@ -721,7 +735,7 @@ impl Launcher {
                     let mut label = LayoutJob::default();
                     label.append(&f.label, 0., TextFormat::simple(font(15.), PAPER));
                     if f.experimental {
-                        label.append("   Essai", 0., TextFormat::simple(font(12.), MUTED));
+                        label.append("   Experimental", 0., TextFormat::simple(font(12.), MUTED));
                     }
                     ui.allocate_ui_with_layout(
                         vec2(width, 28.),
@@ -790,7 +804,7 @@ impl Launcher {
                 rule(ui);
             }
             if !found {
-                info(ui, "Aucun réglage correspondant");
+                info(ui, "No matching settings");
             }
         });
         if changed {

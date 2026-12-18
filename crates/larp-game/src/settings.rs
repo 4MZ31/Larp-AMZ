@@ -292,7 +292,7 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[
             c("en", 0.0),
             c("de", 1.0),
-            c("fr", 2.0),
+            // Leave ID 2 unused so older profiles keep their original language IDs.
             c("pl", 3.0),
             c("tr", 4.0),
             c("zh-CN", 5.0),

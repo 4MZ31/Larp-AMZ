@@ -1,150 +1,165 @@
-# Benchmark automatique du prologue
+# Prologue benchmark
 
-Double-clique sur **`benchmark.cmd`**. Le jeu démarre sur une sauvegarde vierge,
-franchit les écrans de départ et rejoue le prologue. **Au bateau, prends la
-manette et récupère les trois colis largués par l'avion.** Tu gardes la main
-pendant les **3 min 04,880 s** restantes de la prise. Le minuteur continue
-pendant une pause. À l'échéance, le jeu se ferme automatiquement.
-Laisse la console ouverte pour voir le bilan après la fermeture du jeu.
+Select **Series X** or **Series S** in the launcher. Open **Benchmark**,
+choose **Check setup** to verify the installation without starting the game,
+then choose **Run benchmark**. The game starts with a fresh profile,
+navigates the opening menus and replays the prologue automatically.
 
-La mesure s'arrête avant la première accélération du bateau. Tes commandes
-manuelles ne sont ni enregistrées dans la prise ni comptées dans le score.
-Le lanceur indique quand reprendre la main. Aucun bouton de validation n'est
-nécessaire. Prévois une manette branchée pour cette partie.
+**Take the controller at the boat and collect the three packages dropped by
+the plane.** There is no confirmation button. The game closes automatically
+after 3 minutes and 5 seconds (184.880 seconds), even if paused. Scoring stops
+before the first acceleration. The benchmark neither records your manual inputs
+nor includes this section in the score.
 
-Compare uniquement les rapports de version 3 avec `scope` égal à
-`prologue_before_boat`, `comparable` égal à `true` et les mêmes réglages.
-Les anciens scores qui incluaient la navigation couvrent une autre durée.
+Results appear in the launcher once the game closes. Choose **Open report folder**
+to inspect the files for this run. Compare only version 3 reports with
+`scope = prologue_before_boat`, `comparable = true`, matching settings and
+similar cache conditions. Older scores that include the boat cover a different
+part of the route.
 
-## Avant de lancer
+## Before you start
 
-- Utiliser le dossier de jeu configuré dans `game-dir.txt` et Python 3.9 ou plus récent
-  accessible par la commande `python`. Fermer les autres sessions du jeu.
-- Lancer `benchmark.cmd -Check` pour contrôler les fichiers et charger le profil
-  sans exécuter le jeu. Une version incompatible du titre, un trajet absent ou une
-  empreinte différente arrêtent le lanceur. Il ne propose aucun enregistrement.
-- Par défaut, le prologue utilise Series X, 2 560 × 1 440, FSR natif, génération
-  d'images désactivée et une limite de 60 images/s. Le profil de benchmark est
-  indépendant des réglages personnels. Le budget de streaming et le moniteur
-  suivent `options.ini`. Les variantes `-SeriesS` et `-NoMipPrecreate` conservent
-  les mêmes commandes. Comparer les résultats à réglages identiques.
-- Le premier lancement peut être long pendant la compilation des shaders.
-  Les trois secondes qui suivent le préchargement précèdent la confirmation
-  automatique du menu. Les mouvements avant le premier cycle n'ont pas été enregistrés.
-  Le lanceur estime qu'un menu attend une action quand deux relevés de rendu successifs
-  se stabilisent. Pour le premier écran, les deux relevés doivent se situer entre
-  37 et 39 appels de rendu par image (38 observés sur les mentions légales).
-  Le lanceur demande alors deux impulsions
-  du stick gauche vers le bas pour atteindre « Suivant », puis A. Sur les écrans suivants
-  encore bloqués, il tente une ligne vers le bas puis A, jusqu'à 16 séquences au total.
-  La détection repose sur le nombre d'appels de rendu par image et peut varier selon
-  l'écran. Les lignes `benchmark: menu` de `play.log.err` indiquent les commandes envoyées.
-  Le premier cycle interrompt toute navigation et commence au premier état de la prise.
-  Si le jeu reste dans les menus, le lanceur arrête l'essai sans attribuer de score.
+- Connect a controller, select the game folder and close any other game sessions.
+  Install Python 3.9 or later and make sure the `python` command works.
+  The benchmark reads the game location from `game-dir.txt`.
+- Check setup verifies the files and loads the profile. A different game build,
+  a missing route or a failed checksum stops the run. There is no recording mode.
+- Both console profiles use 2560 × 1440, FSR Native, frame generation off and
+  a 60 FPS cap. The launcher passes the selected profile's streaming budget,
+  monitor, FSR frame generation version preference and texture precreation setting.
+  The benchmark uses its own graphics preset and keeps your saves separate.
+- On the first run, shader compilation may take a while. Leave the menus alone
+  while the benchmark advances through them.
 
-## Ce que contient chaque essai
+### Running from a console
 
-À la reprise en main, le lanceur fige les mesures du prologue. Il attend la
-fermeture du jeu pour écrire le rapport et afficher le bilan dans la console.
-Après un double-clic, appuie sur une touche pour fermer cette dernière.
-Le rapport est conservé dans `benchmarks/runs/<date UTC>/result.json`.
-Les sauvegardes de la partie manuelle restent dans
-cette session. Le prochain benchmark recommence sur un profil vierge.
-Le dossier de données ne reçoit initialement que le fichier de réglages fourni.
-Les sauvegardes et le stockage du jeu normal ne sont jamais repris. Une nouvelle
-exécution après interruption utilise un autre dossier. Le cache de benchmark
-`benchmarks/cache/` est conservé entre passages sur la même installation.
-Distinguer le premier passage des suivants dans les comparaisons.
+Double-click `benchmark.cmd` to run Series X. Keep the console open to see the
+results after the game closes. Press a key at the end to close the window.
+You can also run the following commands from the installation folder in PowerShell.
 
-| Fichier de la session | Rôle |
+| Command | Action |
 |---|---|
-| `result.json` | Identité du build, paramètres, contrôle des états et mesures. |
-| `replay.bin` et `inputs.bin` | Référence complète et états publiés pendant le prologue automatique. |
-| `timeline.bin` | Intervalles de la prise, en microsecondes. |
-| `source.csv` | Indice de la prise utilisé à chaque cycle réel, dans l'ordre de `frames.csv`. |
-| `frames.csv` | Cycle depuis zéro, temps monotone en microsecondes et numéro d'image de rendu observé. |
-| `play.log.err`, `gpu-timings.log` | Journaux du moteur et fenêtres de présentation. |
-| `check.log` | Contrôle hors jeu uniquement, sans score. |
-| `rejected.json` | Cause d'un arrêt avant la production du rapport. |
+| `.\benchmark.cmd -Check` | Verify Series X setup without playing. |
+| `.\benchmark.cmd -SeriesS -Check` | Verify Series S setup without playing. |
+| `.\benchmark.cmd -SeriesS` | Run the benchmark on Series S. |
+| `.\benchmark.cmd -NoMipPrecreate` | Run Series X with texture precreation disabled. |
 
-Le lanceur compare chaque état publié aux 28 octets de son indice source.
-Un rejeu incomplet, une transition perdue, un repère manquant ou une dérive
-excessive invalident le résultat. Le rapport donne les FPS rendus, la durée
-couverte, le plus long intervalle et les nombres d'intervalles d'au moins
-50, 100 et 500 ms. Ces seuils sont inclusifs. Le calcul divise le nombre
-d'intervalles de présentation par leur durée cumulée sur les fenêtres complètes
-et valides entre `benchmark: started` et `benchmark: handoff`. Une fenêtre
-qui chevauche la reprise manuelle est exclue. En dessous de 90 % de couverture, `rendered_fps` vaut
-`null` et la commande signale une mesure indisponible.
+The script reads the streaming budget, monitor and FSR frame generation version
+preference from `options.ini`. The console defaults to Series X. Each variant
+uses the same recording.
 
-Les « 1 % low », « 0,1 % low » et « 0,01 % low » sont calculés sur l'ensemble
-des images retenues. Pour chaque seuil, le lanceur prend la fraction la plus
-lente, arrondie au nombre d'images supérieur, puis divise ce nombre par la
-durée cumulée de ces images en secondes. La console indique la taille de chaque
-échantillon. Quelques images peuvent donc suffire à faire varier le 0,01 % low.
-Une série incomplète rend ces trois valeurs indisponibles.
+## Where the results go
 
-La console affiche aussi les moyennes et les pics observés pendant le prologue.
-Le CPU correspond au temps processeur du jeu rapporté à la capacité des
-processeurs logiques disponibles. La RAM est la mémoire résidente du processus.
-Les relevés du moteur donnent l'activité GPU et la VRAM locale utilisée.
-Ces relevés périodiques peuvent manquer de courts pics. Les compteurs absents
-sont signalés comme indisponibles. Les journaux du moteur continuent pendant
-la navigation, qui reste exclue de tous les calculs.
+The benchmark freezes measurements when you take control and waits for the game
+to close before writing the report. Each run has its own folder under
+`benchmarks/runs/<UTC timestamp>/`. Even if a run was interrupted, the next one
+starts fresh with only the supplied settings file. Manual saves stay in that
+run's folder. The benchmark never imports your regular saves or storage.
+The separate `benchmarks/cache/` directory persists across runs on the same
+installation. Distinguish cold and warm runs in comparisons.
 
-## Synchronisation
+| File | Contents |
+|---|---|
+| `result.json` | Build identity, settings, input verification and measurements. Check `comparable` before using a score. |
+| `replay.bin` and `inputs.bin` | Full reference and controller states delivered during the automated prologue. |
+| `timeline.bin` | Recorded intervals in microseconds. |
+| `source.csv` | Source index for each actual tick in the order of `frames.csv`. |
+| `frames.csv` | Zero-based tick, monotonic time in microseconds and observed render frame number. |
+| `play.log.err`, `gpu-timings.log` | Engine log and presentation windows. |
+| `check.log` | Setup check only. No score. |
+| `rejected.json` | Reason a run stopped before producing a report. |
 
-La référence fournie dans `bin/prologue.csv` encode uniquement les changements
-de boutons, gâchettes et axes. Le lanceur rétablit chaque état maintenu et toutes
-les périodes neutres jusqu'au cycle 36 841. Le SHA-256 du flux LARPPAD1 est
+After archiving a session, Python writes `LARP_BENCH_ARCHIVE=<UTC timestamp>`
+on its own line. This identifies the folder for that specific run, including
+setup checks and failed runs. The marker alone does not establish a valid score.
+
+## Reading the numbers
+
+The benchmark compares each controller state with the 28 bytes at its source
+index. An incomplete replay, a lost transition, a missed checkpoint or excessive
+timing drift invalidates the run.
+
+- **Average rendered FPS** divides the number of presentation intervals by
+  their combined duration. Only complete, valid windows between
+  `benchmark: started` and `benchmark: handoff` count. Windows crossing into
+  manual play are excluded. Below 90% coverage, `rendered_fps` is `null`
+  and the benchmark reports that FPS is unavailable.
+- **Frame times** include mean and peak intervals in milliseconds. Counts of
+  intervals at least 50, 100 and 500 ms use inclusive thresholds. An interval
+  of 500 ms counts in all three groups.
+- **1%, 0.1% and 0.01% lows** use the slowest fraction of all retained frames,
+  rounded up to a whole frame count. Each low divides that count by the combined
+  duration of those frames in seconds. A small sample can move the 0.01% low
+  considerably. All three are unavailable if individual frame data is incomplete.
+- **Resource usage** includes average and peak readings. Game CPU is process
+  time relative to the available logical processors. Game RAM is the resident
+  working set. The engine samples GPU activity and local VRAM use. Periodic
+  samples can miss brief peaks. Missing counters appear as unavailable.
+  The engine keeps logging during manual play, which is excluded from all metrics.
+
+## How the replay stays synchronized
+
+### Opening menus
+
+The original recording begins at tick zero, after menu navigation. Three seconds
+after preload the benchmark starts confirming menus. Two successive stable
+rendering reports suggest a menu is waiting for input. On the first screen,
+both reports must show 37 to 39 draw calls per frame (38 observed on the legal
+notice). The benchmark moves the left stick down twice to select Next and
+presses A. On subsequent stationary pages it tries one move down followed by A,
+up to 16 sequences overall. Draw counts depend on the screen. Check
+`benchmark: menu` lines in `play.log.err` for the commands sent. Tick zero ends
+menu navigation. If the menus never advance, the run stops without a score.
+
+### Inputs and checkpoints
+
+`bin/prologue.csv` stores changes to buttons, triggers and axes. The benchmark
+restores each held state and neutral span through tick 36,841. The SHA-256
+of the LARPPAD1 stream is
 `989c69996b7ebdd6c759edab8dcb8e4f7f61e7739bc12d3881345100d8df846d`.
-Le moteur en vérifie aussi le BLAKE3 avant de démarrer.
+The engine also checks its BLAKE3 digest before starting.
 
-Le fichier `bin/prologue-us.csv` contient les intervalles réels de la prise,
-lus de gauche à droite et de haut en bas. Le lanceur et le moteur contrôlent
-leur empreinte. Après le chargement initial, le moteur choisit à chaque cycle
-l'état d'origine correspondant au temps monotone écoulé. Il peut répéter
-une valeur ou passer des échantillons analogiques intermédiaires. Il préserve
-les changements de boutons, les activations et les retours au repos des
-gâchettes et de chaque stick. Il ne ralentit pas le rendu.
+`bin/prologue-us.csv` holds the original intervals, read left to right and
+top to bottom. Both the script and the engine check the timing data. After
+loading, the engine selects the original input corresponding to elapsed
+monotonic time on each tick. It can repeat values or skip intermediate analog
+samples while preserving button transitions and trigger and stick engagement
+and release. Rendering proceeds independently.
 
-Avant chaque plage de commandes, la manette reste neutre jusqu'au repère attendu.
-Le lanceur surveille uniquement la session vierge en cours. Les lignes `benchmark: anchor`
-du journal confirment les recalages. En l'absence de repère, le lanceur finit
-par interrompre l'essai sans score.
+Inputs stay neutral until the expected checkpoint before each active section.
+The benchmark watches only the current session. Check `benchmark: anchor` lines
+for synchronization events. A missing checkpoint eventually stops the run
+without a score.
 
-| Début dans la prise | Repère pendant la période neutre précédente |
+| Source tick | Checkpoint in the preceding neutral span |
 |---|---|
-| 12 587 | Quatrième écriture du profil du joueur. |
-| 20 315 | Transition avant la visée, estimée sur douze relevés de rendu successifs. |
-| 31 305, reprise manuelle | Deuxième écriture de la sauvegarde de mission. |
+| 12,587 | Fourth player profile write. |
+| 20,315 | Transition before aiming, estimated from 12 consecutive rendering reports. |
+| 31,305, manual control | Second mission save write. |
 
-Le moteur contrôle les 36 842 états de la prise, puis rejoue uniquement les
-indices 0 à 31 304 inclus. Le dernier état est neutre. Le cycle 31 305
-correspond à la première accélération en bateau, vers 17 min 37 s dans la
-prise hors menus. Le troisième repère ajuste cette estimation. Le moteur
-rend alors la main sans envoyer cette accélération. Le nombre de cycles
-réels varie selon les FPS. La fermeture est programmée par le moteur à partir
-de cette reprise, même si le calcul du score échoue. Le rapport indique
-`automatic_shutdown` pour distinguer la fin prévue d'une fermeture anticipée.
+The engine checks all 36,842 states but replays only indices 0 through 31,304.
+The final automatic input is neutral. At tick 31,305, about 17 minutes and
+37 seconds into the recording excluding menus, the engine hands over control
+without sending the first boat acceleration. The third checkpoint adjusts the
+actual handoff time. The number of real ticks varies with FPS. The engine
+schedules shutdown from the handoff even if scoring fails. The report's
+`automatic_shutdown` field indicates whether the expected shutdown was confirmed.
 
-Le rapport contrôle les deux plages actives et le dernier LT (10,516 s dans la prise).
-La tolérance est de 150 ms sur les durées et le 99e centile des écarts,
-et de 500 ms sur le pire écart dans chaque plage. Un écart de plus de 10 %
-sur la durée neutre avant la visée ou avant le bateau invalide le score, même
-si le recalage a permis de poursuivre. Ces seuils sont empiriques. Les repères
-visuels peuvent varier selon les réglages. Un essai accepté peut encore
-différer par la position exacte, la physique ou le trafic.
+The report checks both active spans and the final left trigger hold (10.516 s).
+The tolerance is 150 ms for durations and the 99th percentile of timing errors,
+and 500 ms for the worst error in each span. More than 10% drift in the neutral
+span before aiming or before the boat invalidates the score, even if the replay
+resynchronizes. These thresholds are empirical. Visual cues can vary with
+settings. Position, physics and traffic may still vary between accepted runs.
 
-## Intégration dans les builds Windows
+## Windows packaging
 
-La compilation de `larp` prépare les fichiers du benchmark dans le dossier
-`windows-radeon` à côté du binaire Cargo. Depuis la racine du dépôt,
-`./packaging/windows-radeon/build-update.ps1 -PackageDir <nouveau-dossier>`
-assemble le binaire et les fichiers du benchmark en une mise à jour à appliquer
-sur le runtime Radeon complet correspondant. Les bibliothèques et shaders du
-runtime restent nécessaires. Ne jamais distribuer les dossiers de sessions,
-les sauvegardes ni les journaux d'un utilisateur.
+Building `larp` stages benchmark files in `windows-radeon` next to the Cargo
+binary. From the repository root, run
+`./packaging/windows-radeon/build-update.ps1 -PackageDir <new-folder>`
+to assemble an update for the corresponding full Radeon runtime. Runtime
+libraries and shaders remain necessary. Never distribute user sessions, saves
+or logs.
 
-Voir aussi `docs/setup-and-quickstart.md`, `docs/environment-variables.md`,
-`docs/controls-and-input.md` et `tools/frame-report/README.md`.
+See also `docs/setup-and-quickstart.md`, `docs/environment-variables.md`,
+`docs/controls-and-input.md` and `tools/frame-report/README.md`.

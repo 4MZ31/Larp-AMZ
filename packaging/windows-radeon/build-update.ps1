@@ -63,7 +63,10 @@ if ($RuntimeZip) {
         foreach ($entry in $archive.Entries) {
             if (!$entry.FullName.StartsWith($prefix)) { throw 'Unexpected runtime layout.' }
             $relative = $entry.FullName.Substring($prefix.Length)
-            if ($relative -in 'BUILD.txt','README.txt','bin/larp.exe','bin/launch.ps1') { continue }
+            # Keep only the original runtime, licenses, settings and fallback scripts.
+            if ($relative -notin 'LICENSE.txt','configure.cmd','controls.example.ini','options.ini','series-s.cmd','series-x.cmd' -and
+                $relative -notmatch '^(bin|licenses|data|options)/') { continue }
+            if ($relative -in 'bin/larp.exe','bin/launch.ps1','bin/prepare-d4r.ps1') { continue }
             $target = [IO.Path]::GetFullPath((Join-Path $out $relative))
             if (!$target.StartsWith($out + '\', [StringComparison]::OrdinalIgnoreCase)) {
                 throw 'Invalid ZIP path.'
@@ -75,10 +78,19 @@ if ($RuntimeZip) {
         if ($archive) { $archive.Dispose() }
         $stream.Dispose()
     }
+    # Update only the bundled defaults. An update overlay must never replace a player's settings.
+    $settings = Join-Path $out 'data\7952987A\settings.ini'
+    $preset = [IO.File]::ReadAllText($settings).Replace('language = default', 'language = en')
+    $preset = $preset -creplace '(?m)^; Values: default, en, de, [^.]+\.', '; Values: default, en, de, pl, tr, zh-CN, zh-TW, es, pt-BR, ru, it.'
+    [IO.File]::WriteAllText($settings, $preset, [Text.UTF8Encoding]::new($false))
 }
 [IO.Directory]::CreateDirectory((Join-Path $out 'bin')) | Out-Null
 foreach ($file in $files) {
     [IO.File]::Copy((Join-Path $assets $file), (Join-Path $out $file), $false)
+}
+[IO.Directory]::CreateDirectory((Join-Path $out 'profiles')) | Out-Null
+foreach ($file in 'README.txt','prepare-d4r.cmd','bin\prepare-d4r.ps1','profiles\d4r.ini') {
+    [IO.File]::Copy((Join-Path $PSScriptRoot $file), (Join-Path $out $file), $false)
 }
 [IO.File]::Copy($engine, (Join-Path $out 'bin\larp.exe'))
 [IO.File]::Copy($launcher, (Join-Path $out 'LARP-AMZ.exe'))

@@ -1,44 +1,52 @@
-# LARP AMZ pour Windows x64
+# LARP AMZ for Windows x64
 
-## Premier démarrage
+## First launch
 
-1. Extrayez le ZIP complet dans un dossier accessible en écriture. Gardez ensemble `LARP-AMZ.exe`, `bin`, `data` et les fichiers de configuration. Le paquet ne contient aucun fichier du jeu.
-2. Ouvrez **LARP-AMZ.exe** sans élévation de privilèges. Cliquez sur **Choisir le dossier du jeu** et indiquez le dossier contenant `game_scarlett_master.exe`. Pour le changer, ouvrez **Diagnostics → Dossier du jeu**.
-3. Sélectionnez **Series X** ou **Series S**. Le premier choix initialise la seconde console avec les mêmes réglages. Elles gardent ensuite des configurations indépendantes. Les deux utilisent le même `bin/larp.exe` et les sauvegardes de cette installation.
-4. Réglez la sortie, le rendu et les limites dans les pages correspondantes. Survolez une ligne pour afficher son aide. Le filtre accepte le libellé et la clé interne. Les options « Essai » proviennent de réglages expérimentaux et peuvent ne produire aucun effet visible sur certaines versions du jeu.
-5. **Jouer** démarre directement le jeu. **Préparer et jouer** traite d’abord les pipelines connus. Le démarrage automatique demande une fin confirmée, sans entrée manquante. Les symboles de validation dans le jeu restent ceux du jeu, selon les commandes et la manette.
+1. Extract the entire ZIP into a writable folder. Keep `LARP-AMZ.exe`, `bin`, `data` and the configuration files together. Supply your own game files.
+2. Open **LARP-AMZ.exe** as a standard user. Select **Choose game folder** and point it to the folder containing `game_scarlett_master.exe`. To change it later, open **Diagnostics → Game folder**.
+3. Choose **Series X** or **Series S**. The first selection initializes both consoles with the same settings. After that, each console keeps its own configuration. Both use the same `bin/larp.exe` and saved games.
+4. Set the display, rendering and performance options. Hover over a row for help. Search by label or internal key. Settings marked **Experimental** may have no visible effect on some game versions.
+5. Select **Play** to start immediately or **Prepare and play** to process known pipelines first. Automatic launch requires successful preparation with no missing entries. In-game button prompts depend on your input settings and controller.
 
-**Avertissement pour la découverte à froid.** Un PC de test a redémarré de façon imprévue pendant un essai d’amorçage sans catalogue. La cause reste indéterminée. La découverte expérimentale exige une confirmation distincte. Pour éviter cette étape, annulez et revenez à **Jouer**. Un lancement ordinaire peut lui aussi compiler des pipelines.
+> **First-run caution.** On an empty catalog, the launcher asks before starting the game for experimental pipeline discovery. A test PC restarted unexpectedly during discovery and again during a separate build with the game closed. The cause is unknown. We recommend declining discovery and selecting **Play**. Normal play records new pipelines as it encounters them.
 
-## Commandes
+## Run a benchmark
 
-- Utilisez la souris ou Tab et Maj+Tab pour parcourir les commandes. Les flèches déplacent le focus. Entrée active une commande. Page précédente et Page suivante changent de section. Échap revient à l’accueil.
-- Une manette reconnue par Windows.Gaming.Input utilise la croix directionnelle, A et B, LB et RB. Le launcher lit aussi les boutons standard de certaines DualShock 4 et DualSense HID, avec Croix, Rond, L1 et R1. Les champs texte et le sélecteur Windows peuvent nécessiter le clavier ou la souris. Les contrôles physiques restent à valider.
-- La fermeture du launcher laisse le jeu en cours. **Profils** propose aussi la fermeture automatique. Pendant une préparation, fermer demande l’arrêt et attend la fin des écritures. L’installateur optionnel d4r doit terminer son travail.
+Choose **Series X** or **Series S** on **Home**, then open **Benchmark**. The benchmark requires Python 3.9 or later on your PATH. **Check setup** verifies the installation and the recorded route without starting the game.
 
-## Configurations et fichiers
+Select **Run benchmark**. The launcher stays open, even when automatic closing is enabled for normal play. The benchmark uses its own settings, saves and cache. It uses the selected console, streaming budget, monitor, FSR frame generation version preference and texture precreation setting. It caps the run at 60 FPS. Leave the controls alone during the automated prologue. At the boat, take control for the last 3 minutes and 5 seconds. This manual section is excluded from scoring.
 
-**Profils** propose Performance, Équilibré, Qualité et Qualité maximale. Ces préréglages conservent la résolution de sortie, demandent FSR, coupent le flou et la génération d’images et choisissent respectivement Performance, Équilibré, Qualité et Natif. Performance réduit en plus les textures d’un niveau. La suggestion est une heuristique de VRAM dédiée, à vérifier sur votre matériel.
+The results appear when the game closes. Review rendered FPS, lows, frame times, stalls, timing coverage and resource use. Missing samples appear as unavailable. If the run fails validation, the launcher shows the reason instead of a score. **Open report folder** opens the current run under `benchmarks/runs`. The console commands in `benchmark.md` still work.
 
-Les changements sont sauvegardés dans `launcher/profiles.ini`. **Appliquer à F10**, la préparation ou le lancement mettent à jour les fichiers du moteur. F10 reste utilisable pendant la partie, sauf pour les valeurs verrouillées explicitement par la commande ou l’environnement. Gardez le launcher ouvert pour mémoriser la configuration de la dernière session terminée avec un code de sortie nul. Une sortie normale ne certifie pas la qualité du rendu.
+## Controls
 
-Donnez un nom au profil puis choisissez **Enregistrer**. Chargez-le, modifiez les réglages et sélectionnez **Mettre à jour** pour remplacer ce profil. **Exporter** écrit un fichier `launcher/profil-*.ini` contenant uniquement les réglages. **Importer** contrôle les clés et valeurs avant de modifier la configuration courante. **Réinitialiser** rétablit les réglages de référence. Les sauvegardes du jeu restent dans `data`.
+- Use the mouse or press Tab and Shift+Tab to move between controls. Arrow keys move focus. Enter activates a control. Page Up and Page Down switch sections. Escape returns home.
+- On a Windows.Gaming.Input controller, use the D-pad, A and B, and the shoulder buttons. Some DualShock 4 and DualSense HID controllers also support the D-pad, Cross, Circle, L1 and R1. Text fields and the Windows file picker may require a keyboard or mouse. Physical controller support still needs testing.
+- Closing the launcher during normal play leaves the game running. **Profiles** also lets you close the launcher automatically when the game starts. During pipeline preparation the launcher requests cancellation and waits for pending writes. If the optional d4r installer is running, let it finish.
 
-La [matrice des réglages et limites](launcher-settings.md) détaille les fichiers, technologies et restrictions. Les versions FSR et presets DLSS sont des préférences. Vérifiez le fournisseur effectivement retenu dans le journal. Le modèle d4r est préparé séparément du DLSS FG. **Diagnostics → Préparer d4r** appelle à la demande l’installateur PowerShell de la distribution, sans console visible. Il vérifie le SHA-256 du téléchargement. L’archive ne distribue pas les modèles privés ou caches locaux.
+## Profiles and settings
 
-## Shaders et pipelines
+**Profiles** offers four presets. All keep the output resolution, select FSR, and turn off motion blur and frame generation. **Performance**, **Balanced**, **Quality** and **Maximum Quality** use the Performance, Balanced, Quality and Native FSR modes respectively. Performance also lowers texture detail by one level. The suggested preset is an estimate based on dedicated VRAM.
 
-La [description technique](precompile.md) explique le catalogue, les clés, la reprise et le protocole. **Vérifier** relit les blobs référencés et contrôle leur intégrité. **Précompiler** réutilise le manifeste et les fichiers présents. **Reconstruire** régénère les PSO connus, sans suppression globale. Après une annulation, **Reprendre** réutilise les écritures terminées. Une préparation à total inconnu n’affiche aucun pourcentage. Le catalogue s’enrichit avec le jeu, notamment après le menu.
+The launcher saves changes in `launcher/profiles.ini`. **Apply to F10**, pipeline preparation and normal launch update the engine files. F10 remains available while playing, except for values fixed by a command-line option or environment variable. Keep the launcher open to record the last configuration that exited with status zero. A normal exit does not establish rendering quality.
 
-## Diagnostic et secours
+Name your profile and select **Save**. To replace it, load it, adjust your settings and select **Update**. **Export** writes only the settings to `launcher/profile-*.ini`. **Import** validates keys and values before applying the profile. **Reset** restores default settings. Game saves stay in `data`.
 
-**Diagnostics** affiche les moniteurs, les versions disponibles, la mémoire et le pilote. La marge DXGI est le budget du processus moins son usage lors de la sonde. Le rapport `launcher/diagnostic.txt` est local. Consultez `logs/precompile.log`, `logs/discovery.log`, `logs/d4r-install.log` et `logs/play.log`. DRED reste désactivé par défaut. Les sessions DRED utilisent `diagnostics` et celles sans précréation de textures utilisent `logs-no-precreate`. Relisez tout journal avant de le partager.
+The [settings guide](launcher-settings.md) lists files, supported features and restrictions. FSR versions and DLSS presets are preferences. Check the play log for the active provider. **Diagnostics → Prepare d4r** runs the optional PowerShell installer in the background and verifies the download against its SHA-256 checksum. The d4r model provides super resolution only. The package excludes private models and local caches.
 
-Les scripts `series-x.cmd`, `series-s.cmd`, `configure.cmd` et `benchmark.cmd` restent utilisables. Ne lancez pas plusieurs jeux, préparations ou benchmarks sur le même dossier. Le benchmark garde son protocole et ses propres réglages dans [benchmark.md](../benchmark.md).
+## Shaders and pipelines
 
-## Compilation et distribution
+**Verify** reads the referenced pipeline files and checks their integrity. **Precompile** reuses the manifest and compatible files. **Rebuild** recreates known pipelines and keeps unrelated caches intact. After cancellation, **Resume** reuses completed writes. The launcher shows a percentage only when it knows the total. The catalog grows during play as you encounter new scenes and effects. See the [preparation guide](precompile.md) for cache keys, interruption handling and the progress protocol.
 
-Rust x64 MSVC suit `rust-toolchain.toml`. Lancez les commandes depuis la racine des sources. Le script crée un nouveau dossier et refuse une destination existante. Sans `-RuntimeZip`, il crée uniquement les fichiers de mise à jour. Pour un ZIP complet, fournissez le ZIP original Windows x64 v0.0.8, dont le script vérifie l’empreinte.
+## Diagnostics and fallback scripts
+
+**Diagnostics** lists monitors, available component versions, memory and the driver. DXGI headroom is the process budget minus current usage at the time of detection. The report stays local in `launcher/diagnostic.txt`. Check `logs/precompile.log`, `logs/discovery.log`, `logs/d4r-install.log` and `logs/play.log` as needed. DRED defaults to off. DRED sessions use `diagnostics`. Sessions with texture precreation disabled use `logs-no-precreate`. Review the contents before sharing logs.
+
+The scripts `series-x.cmd`, `series-s.cmd`, `configure.cmd` and `benchmark.cmd` remain available. Run only one game, pipeline preparation or benchmark at a time in each installation.
+
+## Building the Windows package
+
+Use the x64 MSVC Rust toolchain from `rust-toolchain.toml`. Run these commands from the source root. The script creates a new folder and refuses to overwrite an existing one. Omit `-RuntimeZip` to build an update only. To build a complete ZIP, provide the original Windows x64 v0.0.8 ZIP. The script verifies its checksum before using it.
 
 ```powershell
 cargo test --locked -p larp-launcher
@@ -49,4 +57,4 @@ cargo build --locked --release -p larp-launcher
 .\packaging\windows-radeon\build-update.ps1 -PackageDir .\target\LARP-AMZ -RuntimeZip .\Larp-AMZ-v0.0.8-Windows-x64.zip
 ```
 
-Le launcher emploie egui/eframe, le rendu natif Glow et les API Windows. Le décor vectoriel est dessiné en Rust. Direction d’interface inspirée de [unslop de Damir Sokolovsky](https://github.com/heydamir/unslop), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+The launcher uses egui/eframe, Glow and Windows APIs. Rust draws the vector artwork. The interface takes inspiration from [unslop by Damir Sokolovsky](https://github.com/heydamir/unslop), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

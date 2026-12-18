@@ -1,7 +1,9 @@
+mod bench;
 mod pages;
 
 use crate::{
     art::{self, INK, ROSE},
+    benchmark::{Mode, Report},
     hardware::Hardware,
     jobs::{self, Event, Job, Progress, Task},
     native,
@@ -17,17 +19,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PAGES: [&str; 10] = [
-    "Accueil",
-    "Affichage",
-    "Graphismes",
+const BENCHMARK: usize = 10;
+const PAGES: [&str; 11] = [
+    "Home",
+    "Display",
+    "Graphics",
     "Upscaling",
     "Frame Generation",
-    "Performances",
-    "Shaders et pipelines",
-    "Profils",
-    "Paramètres avancés",
+    "Performance",
+    "Shaders and pipelines",
+    "Profiles",
+    "Advanced settings",
     "Diagnostics",
+    "Benchmark",
 ];
 const PAPER: Color32 = Color32::from_rgb(245, 242, 248);
 const TEXT: Color32 = Color32::from_rgb(193, 187, 201);
@@ -130,13 +134,13 @@ fn rule(ui: &mut Ui) {
 }
 fn value(v: &str) -> String {
     match v {
-        "default" => "Par défaut",
-        "off" => "Désactivé",
-        "on" => "Activé",
-        "native" => "Natif",
-        "quality" => "Qualité",
-        "balanced" => "Équilibré",
-        "ultra quality" => "Ultra qualité",
+        "default" => "Default",
+        "off" => "Off",
+        "on" => "On",
+        "native" => "Native",
+        "quality" => "Quality",
+        "balanced" => "Balanced",
+        "ultra quality" => "Ultra quality",
         "performance" => "Performance",
         "ultra performance" => "Ultra performance",
         "fsr" => "AMD FSR",
@@ -145,16 +149,16 @@ fn value(v: &str) -> String {
         "xess" => "Intel XeSS FG",
         "mvfg" => "LARP MVFG",
         "ditto" => "Ditto FG",
-        "windowed" => "Fenêtré",
-        "borderless" => "Sans bordure",
-        "low" => "Faible",
-        "medium" => "Moyen",
-        "high" => "Élevé",
+        "windowed" => "Windowed",
+        "borderless" => "Borderless",
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
         "ultra" => "Ultra",
-        "full" => "Complet",
-        "1 level down" => "−1 niveau",
-        "2 levels down" => "−2 niveaux",
-        "auto" => "Automatique",
+        "full" => "Full",
+        "1 level down" => "−1 level",
+        "2 levels down" => "−2 levels",
+        "auto" => "Automatic",
         "2x" => "2×",
         "3x" => "3×",
         "4x" => "4×",
@@ -191,6 +195,7 @@ pub struct Launcher {
     initial_focus: bool,
     cache_seen: bool,
     report: String,
+    result: Option<Box<Report>>,
 }
 
 impl Launcher {
@@ -235,6 +240,7 @@ impl Launcher {
             initial_focus: true,
             cache_seen,
             report: String::new(),
+            result: None,
         }
     }
     fn change(&mut self) {
@@ -249,7 +255,10 @@ impl Launcher {
             && let Err(e) = self.p.save(&self.root)
         {
             self.unsaved = true;
-            self.fail(format!("Enregistrement impossible · {e:#}"));
+            self.fail(format!(
+                "Could not save your settings · {}",
+                crate::message(&e)
+            ));
             return false;
         }
         self.unsaved = false;
@@ -270,9 +279,19 @@ impl Launcher {
         if self.job.is_some() || !self.save() {
             return;
         }
+        if matches!(task, Task::Benchmark(_)) {
+            if self.game.as_os_str().is_empty() {
+                self.start(ctx, Task::Folder);
+                return;
+            }
+            self.result = None;
+            self.page(BENCHMARK);
+        }
         if task.preparation() || task == Task::Play {
             if task == Task::Verify && self.p.values["warm_manifest"] == "off" {
-                self.fail("Activez le manifeste des pipelines dans Paramètres avancés pour vérifier les caches".into());
+                self.fail(
+                    "Enable the pipeline manifest in Advanced settings to verify the cache.".into(),
+                );
                 return;
             }
             if self.game.as_os_str().is_empty() {
@@ -310,11 +329,13 @@ impl Launcher {
         }
         self.error = false;
         self.status = match task {
-            Task::Play => "Démarrage du jeu",
-            Task::Install => "Installation de d4r en cours · voir logs/d4r-install.log",
-            Task::Check => "Vérification des fichiers",
-            Task::Folder | Task::Import => "Sélection en cours",
-            Task::Apply => "Application des réglages",
+            Task::Benchmark(Mode::Check) => "Checking benchmark setup…",
+            Task::Benchmark(Mode::Run) => "Starting the prologue…",
+            Task::Play => "Starting the game",
+            Task::Install => "Installing d4r · See logs/d4r-install.log",
+            Task::Check => "Checking files",
+            Task::Folder | Task::Import => "Waiting for selection",
+            Task::Apply => "Applying settings",
             _ => "",
         }
         .into();
@@ -325,12 +346,14 @@ impl Launcher {
             let event = match job.rx.try_recv() {
                 Ok(e) => e,
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(_) => Event::End(Err(anyhow::anyhow!("Tâche interrompue sans résultat"))),
+                Err(_) => Event::End(Err(anyhow::anyhow!("Task stopped without a result"))),
             };
             if job.task.preparation() && !job.playing {
                 self.elapsed = job.start.elapsed();
             }
             match event {
+                Event::BenchStatus(line) => self.status = line,
+                Event::BenchResult(result) => self.result = Some(result),
                 Event::Hardware(hw) => self.hw = Some(hw),
                 Event::Folder(game) => {
                     self.game = game;
@@ -348,7 +371,7 @@ impl Launcher {
                 }
                 Event::Started => {
                     job.playing = true;
-                    self.status = "Jeu en cours · vous pouvez fermer cette fenêtre".into();
+                    self.status = "Game running · You can close this window".into();
                     if self.p.close || self.close_pending {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
@@ -372,14 +395,22 @@ impl Launcher {
                     {
                         self.confirm = Some(Task::Discover(job.task == Task::PreparePlay));
                     }
+                    let benchmark_finished = matches!(job.task, Task::Benchmark(_));
                     self.job = None;
+                    if benchmark_finished {
+                        self.page(BENCHMARK);
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                    }
                     match r {
                         Ok(s) => {
                             if !self.error {
                                 self.status = s;
                             }
                         }
-                        Err(e) => self.fail(format!("{e:#}")),
+                        Err(e) => self.fail(crate::message(&e)),
                     }
                     if self.close_pending {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -452,7 +483,7 @@ impl Launcher {
             .size(13.),
         );
         ui.label(
-            RichText::new("  Pg. préc. / suiv.    ·    LB / RB")
+            RichText::new("  PgUp / PgDn    ·    LB / RB")
                 .color(MUTED)
                 .size(13.),
         );
@@ -488,7 +519,17 @@ impl eframe::App for Launcher {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.poll(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
-            if let Some(j) = &self.job
+            // The runner writes progress to our pipe until its archive is safe.
+            // Closing the reader early can interrupt the replay or lose results.
+            if self
+                .job
+                .as_ref()
+                .is_some_and(|j| matches!(j.task, Task::Benchmark(_)))
+            {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.status =
+                    "Benchmark in progress · Minimize this window until the run finishes.".into();
+            } else if let Some(j) = &self.job
                 && !j.playing
                 && (j.task.preparation()
                     || matches!(j.task, Task::Install | Task::Play | Task::Apply))
@@ -504,10 +545,10 @@ impl eframe::App for Launcher {
         }
         if self.confirm.is_none() {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
-                self.page((self.page + 1) % 10);
+                self.page((self.page + 1) % PAGES.len());
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
-                self.page((self.page + 9) % 10);
+                self.page((self.page + PAGES.len() - 1) % PAGES.len());
             }
             if ctx.input(|i| i.key_pressed(Key::Escape)) && !Popup::is_any_open(ctx) {
                 self.page(0);
@@ -546,11 +587,11 @@ impl eframe::App for Launcher {
                     );
                     if self.unsaved {
                         ui.horizontal(|ui| {
-                            if ui.button("Réessayer").clicked() && self.save() {
+                            if ui.button("Retry").clicked() && self.save() {
                                 self.status.clear();
                                 self.error = false;
                             }
-                            if ui.button("Fermer sans enregistrer").clicked() {
+                            if ui.button("Close without saving").clicked() {
                                 self.unsaved = false;
                                 self.dirty = None;
                                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -577,6 +618,7 @@ impl eframe::App for Launcher {
                                 match self.page {
                                     6 => self.preparation(ui),
                                     7 => self.profiles(ui),
+                                    BENCHMARK => self.benchmark(ui),
                                     _ => {
                                         if self.page == 9 {
                                             self.diagnostics(ui);
@@ -592,15 +634,15 @@ impl eframe::App for Launcher {
             let modal=Modal::new(Id::new("confirm")).show(ctx,|ui|{
                 ui.set_width(400.);
                 let (title,details)=match task {
-                    Task::Install=>("Préparer d4r","L’installateur fourni téléchargera environ 273 Mio, vérifiera l’archive et préparera le modèle M pour ce GPU."),
-                    Task::Discover(_)=>("Découvrir les premiers pipelines","Le catalogue est vide. Cette étape expérimentale ouvre le jeu jusqu’au menu puis le ferme. Un redémarrage inattendu de Windows a été observé pendant un essai à froid. Sa cause est inconnue. Vous pouvez annuler et utiliser Jouer."),
-                    _=>("Reconstruire les pipelines","Les pipelines connus seront recompilés et remplacés après réussite. Les sauvegardes et autres caches sont conservés."),
+                    Task::Install=>("Prepare d4r","The installer will download about 273 MiB, verify the archive and prepare model M for this GPU."),
+                    Task::Discover(_)=>("Discover initial pipelines","The catalog is empty. This experimental step starts the game, waits for the menu and closes the game. A test PC restarted unexpectedly during a cold run. The cause is unknown. To skip discovery, select Cancel and then Play."),
+                    _=>("Rebuild pipelines","Each known pipeline will be replaced after it compiles successfully. Your saves and other caches will stay intact."),
                 };
                 heading(ui,title);
                 info(ui,details);
                 ui.horizontal(|ui|{
-                    if button(ui,"Annuler",false).clicked(){self.confirm=None;}
-                    if button(ui,"Continuer",true).clicked(){self.confirm=None;self.start(ctx,task);}
+                    if button(ui,"Cancel",false).clicked(){self.confirm=None;}
+                    if button(ui,"Continue",true).clicked(){self.confirm=None;self.start(ctx,task);}
                 });
             });
             if modal.should_close() {

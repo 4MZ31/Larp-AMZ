@@ -19,11 +19,11 @@ mod tests;
 
 const TITLE: &str = "game_scarlett_master.exe";
 
-fn required(root: &Path, file: &str) -> Result<()> {
+pub(crate) fn required(root: &Path, file: &str) -> Result<()> {
     let path = root.join(file);
     ensure!(
         path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0),
-        "Fichier absent, vide ou inaccessible ({file})"
+        "Missing, empty or inaccessible file ({file})"
     );
     Ok(())
 }
@@ -31,11 +31,11 @@ fn required(root: &Path, file: &str) -> Result<()> {
 pub fn check(root: &Path, game: &Path) -> Result<()> {
     ensure!(
         root.is_absolute() && game.is_absolute(),
-        "Sélectionnez le dossier du jeu"
+        "Select the game folder"
     );
     required(root, "bin/larp.exe")?;
     let shaders = root.join("bin/shader-replace");
-    let mut entries = fs::read_dir(shaders).context("Dossier bin/shader-replace inaccessible")?;
+    let mut entries = fs::read_dir(shaders).context("Cannot read bin/shader-replace")?;
     ensure!(
         entries.any(|entry| entry.is_ok_and(|e| {
             e.path()
@@ -43,7 +43,7 @@ pub fn check(root: &Path, game: &Path) -> Result<()> {
                 .is_some_and(|s| s.eq_ignore_ascii_case("dxil"))
                 && e.path().is_file()
         })),
-        "Aucun shader DXIL dans bin/shader-replace"
+        "No DXIL shaders found in bin/shader-replace"
     );
     for file in [
         TITLE,
@@ -57,18 +57,19 @@ pub fn check(root: &Path, game: &Path) -> Result<()> {
     }
     // This Windows distribution ships settings for a single title. Reject
     // unrelated installations instead of preparing the wrong data directory.
-    let manifest = fs::read_to_string(game.join("MicrosoftGame.config"))?;
+    let manifest = fs::read_to_string(game.join("MicrosoftGame.config"))
+        .context("Cannot read MicrosoftGame.config")?;
     let id = manifest
         .split_once("<TitleId>")
         .and_then(|(_, text)| text.split_once("</TitleId>"));
     ensure!(
         id.is_some_and(|(v, _)| v.trim().eq_ignore_ascii_case(TITLE_ID)),
-        "Identifiant de titre absent ou incompatible dans MicrosoftGame.config"
+        "Missing or unsupported title ID in MicrosoftGame.config"
     );
     Ok(())
 }
 
-fn hidden(exe: PathBuf, root: &Path) -> Command {
+pub(crate) fn hidden(exe: PathBuf, root: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.current_dir(root)
         .creation_flags(CREATE_NO_WINDOW.0)
@@ -110,7 +111,8 @@ fn command(
     settings::validate(values)?;
     check(root, game)?;
     for dir in ["data", "cache", "logs"] {
-        fs::create_dir_all(root.join(dir)).with_context(|| format!("Création du dossier {dir}"))?;
+        fs::create_dir_all(root.join(dir))
+            .with_context(|| format!("Cannot create the {dir} folder"))?;
     }
     let bin = root.join("bin");
     let mut cmd = hidden(bin.join("larp.exe"), root);
@@ -169,7 +171,9 @@ fn command(
 }
 
 pub fn precompile(root: &Path, game: &Path, series_s: bool, values: &Values) -> Result<Command> {
-    command(root, game, series_s, values, "precompile")
+    let mut cmd = command(root, game, series_s, values, "precompile")?;
+    cmd.env("LARP_LANGUAGE", "en");
+    Ok(cmd)
 }
 
 pub fn run(
@@ -193,33 +197,40 @@ pub fn run(
 pub fn play(root: &Path, game: &Path, series_s: bool, values: &Values) -> Result<Child> {
     let mut cmd = run(root, game, series_s, values, false)?;
     let logs = log_folder(root, values);
-    fs::create_dir_all(&logs)?;
-    let output = File::create(logs.join("play.log")).context("Impossible d’ouvrir play.log")?;
+    fs::create_dir_all(&logs).context("Cannot create the log folder")?;
+    let output = File::create(logs.join("play.log")).context("Cannot open play.log")?;
     if values["gpu_timings"] == "on" {
         cmd.env("LARP_GPU_REPORT_PATH", logs.join("gpu-timings.log"));
     }
     // Duplicate the handle rather than pipe either stream to the launcher.
     // Closing the parent cannot block the game or discard its remaining logs.
-    cmd.stdout(output.try_clone()?)
-        .stderr(output)
-        .spawn()
-        .context("Démarrage de bin/larp.exe")
+    cmd.stdout(
+        output
+            .try_clone()
+            .context("Cannot duplicate the log handle")?,
+    )
+    .stderr(output)
+    .spawn()
+    .context("Cannot start bin/larp.exe")
 }
 
-/// Explicit opt-in only. Use the packaged, pinned installer, never a command
-/// provided in an imported profile or a shell found on the current PATH.
-pub fn install_d4r(root: &Path) -> Result<Command> {
-    ensure!(root.is_absolute(), "Dossier d’installation invalide");
-    required(root, "bin/prepare-d4r.ps1")?;
+pub(crate) fn system_dir() -> Result<PathBuf> {
     let mut buffer = [0u16; 512];
     // SAFETY: the OS writes at most buffer.len() UTF-16 units into the slice.
     let len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
     ensure!(
         len > 0 && len < buffer.len(),
-        "Dossier système Windows inaccessible"
+        "Cannot access the Windows system folder"
     );
-    let system = PathBuf::from(OsString::from_wide(&buffer[..len]));
-    let ps = system.join("WindowsPowerShell/v1.0/powershell.exe");
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..len])))
+}
+
+/// Explicit opt-in only. Use the packaged, pinned installer, never a command
+/// provided in an imported profile or a shell found on the current PATH.
+pub fn install_d4r(root: &Path) -> Result<Command> {
+    ensure!(root.is_absolute(), "Invalid installation folder");
+    required(root, "bin/prepare-d4r.ps1")?;
+    let ps = system_dir()?.join("WindowsPowerShell/v1.0/powershell.exe");
     let mut cmd = hidden(ps, root);
     cmd.args([
         "-NoLogo",

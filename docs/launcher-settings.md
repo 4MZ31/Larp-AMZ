@@ -4,6 +4,8 @@ The launcher uses the current installation as its working directory. Select the 
 
 ## What survives a restart
 
+The launcher always uses English. **In-game menu language** controls the F10 menu, performance overlay and advisor. The full Windows package starts with English selected. An update overlay leaves your existing settings file in place.
+
 | File relative to the launcher | Owner and behavior |
 | --- | --- |
 | `game-dir.txt` | Path to the game directory. The two fallback scripts can read this file. |

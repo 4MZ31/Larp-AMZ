@@ -84,7 +84,7 @@ fn version(path: &Path) -> Option<String> {
             }
         }
     }
-    Some("Présent".into())
+    Some("Installed".into())
 }
 fn dotted(bits: u64) -> String {
     format!(
@@ -128,7 +128,7 @@ fn screen(output: &IDXGIOutput) -> Option<Screen> {
                 mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency
             )
         } else {
-            "Fréquence Windows".into()
+            "Windows refresh rate".into()
         };
         let mut modes = BTreeSet::new();
         let mut n = 0;
@@ -209,7 +209,7 @@ impl Hardware {
         };
         if let Err(e) = h.probe() {
             h.problem = Some(format!(
-                "DirectX 12 et barrières avancées indisponibles ({})",
+                "DirectX 12 with enhanced barriers is unavailable ({})",
                 e.code()
             ));
         }
@@ -225,7 +225,7 @@ impl Hardware {
             ("Streamline", "streamline/sl.interposer.dll"),
             ("DittoSR", "dittosr/amd_fidelityfx_dx12.dll"),
             ("Neural", "dlss5nr/dlss5nr_runtime.dll"),
-            ("Modèle NR", "dlss5nr/nvngx_dlssnr.dll"),
+            ("NR model", "dlss5nr/nvngx_dlssnr.dll"),
             ("Agility SDK", "D3D12/D3D12Core.dll"),
         ] {
             let mut found = version(&bin.join(file));
@@ -250,7 +250,7 @@ impl Hardware {
         let ngx = ["nvngx.dll", "_nvngx.dll", "dlss/_nvngx.dll"]
             .into_iter()
             .find_map(|f| version(&bin.join(f)));
-        h.installed.push(("NGX local", ngx));
+        h.installed.push(("Local NGX", ngx));
         h
     }
 
@@ -321,7 +321,7 @@ impl Hardware {
                 self.dxr = Some(opts.RaytracingTier.0);
                 if self.dxr == Some(0) {
                     self.problem =
-                        Some("Ce GPU ne prend pas en charge le ray tracing DXR requis".into());
+                        Some("This GPU lacks the required DXR ray tracing support".into());
                 }
             }
         }
@@ -349,22 +349,24 @@ impl Hardware {
             .unwrap_or("default");
         match (key, v) {
             ("frame_generation", _) if up == "off" => {
-                Some("Sélectionnez un upscaler pour fournir profondeur et mouvements")
+                Some("Select an upscaler to supply depth and motion vectors")
             }
-            ("fg_backend", "streamline") if !self.has("Streamline") => Some("Streamline absent"),
+            ("fg_backend", "streamline") if !self.has("Streamline") => {
+                Some("Streamline is missing")
+            }
             ("frame_generator", "fsr" | "mvfg" | "ditto")
                 if vals.get("fg_backend").is_some_and(|b| b == "streamline") =>
             {
-                Some("Streamline utilise uniquement DLSS FG")
+                Some("Streamline only supports DLSS FG")
             }
             ("dlss_preset", _) if !matches!(up, "default" | "dlss") => {
-                Some("Sélectionnez DLSS pour modifier cette préférence")
+                Some("Select DLSS to change this setting")
             }
             ("fsr_version", _) if !matches!(up, "default" | "fsr") => {
-                Some("Sélectionnez FSR pour modifier cette préférence")
+                Some("Select FSR to change this setting")
             }
             ("display_monitor", id) if !self.screens.iter().any(|s| s.id == id) => {
-                Some("Écran déconnecté")
+                Some("Monitor disconnected")
             }
             ("hdr", "on")
                 if !self.screens.is_empty()
@@ -376,47 +378,47 @@ impl Hardware {
                         })
                         .all(|s| s.hdr == Some(false)) =>
             {
-                Some("Activez le HDR dans Windows sur cet écran")
+                Some("Enable HDR in Windows for this monitor")
             }
             ("upscaler", "dlss")
-                if !self.has("d4r") && !self.has("DLSS") && !self.has("NGX local") =>
+                if !self.has("d4r") && !self.has("DLSS") && !self.has("Local NGX") =>
             {
                 Some(if amd {
-                    "Préparez d4r dans Diagnostics"
+                    "Set up d4r in Diagnostics"
                 } else {
-                    "Module DLSS absent"
+                    "DLSS module missing"
                 })
             }
             ("upscaler", "fsr") if !self.has("FSR API") || !self.has("FSR") => {
-                Some("Modules FSR absents")
+                Some("FSR modules missing")
             }
             ("upscaler", "dittosr") | ("frame_generator", "ditto") if !self.has("DittoSR") => {
-                Some("Module DittoSR absent")
+                Some("DittoSR module missing")
             }
             ("frame_generator", "fsr") if !self.has("FSR API") || !self.has("FSR FG") => {
-                Some("Modules FSR FG absents")
+                Some("FSR FG modules missing")
             }
             ("frame_generator", "dlss") if !self.has("DLSS FG") => {
-                Some("DLSS FG absent, d4r ne fournit que la super-résolution")
+                Some("DLSS FG is missing. d4r only provides super resolution")
             }
             ("frame_generator", "xess") if !self.has("XeSS FG") || !self.has("XeLL") => {
-                Some("Modules XeSS FG et XeLL nécessaires")
+                Some("Requires both XeSS FG and XeLL")
             }
             ("frame_generation", "3x" | "4x" | "5x" | "6x")
                 if matches!(fg, "fsr" | "xess" | "ditto")
                     || (fg == "default" && !nvidia && self.has("FSR FG")) =>
             {
-                Some("Ce générateur est limité à 2×")
+                Some("This frame generator is limited to 2×")
             }
             ("neural_rendering", "on")
-                if (self.vendor != 0 && !amd) || !self.has("Neural") || !self.has("Modèle NR") =>
+                if (self.vendor != 0 && !amd) || !self.has("Neural") || !self.has("NR model") =>
             {
-                Some("Runtime et modèle neuronaux Radeon nécessaires")
+                Some("Requires the Radeon neural runtime and model")
             }
-            ("antilag2", _) if !amd => Some("Anti-Lag 2 nécessite une Radeon"),
-            ("nvapi_cvv" | "reflex", _) if !nvidia => Some("Fonction du pilote NVIDIA"),
+            ("antilag2", _) if !amd => Some("Anti-Lag 2 requires a Radeon GPU"),
+            ("nvapi_cvv" | "reflex", _) if !nvidia => Some("Requires an NVIDIA driver"),
             ("keep_graphics_pipelines", "on") if self.ram < 60 * 1024 => {
-                Some("64 Go de mémoire système recommandés par le moteur")
+                Some("The engine recommends 64 GB of system RAM")
             }
             _ => None,
         }
@@ -434,7 +436,7 @@ mod tests {
         };
         let v = Values::new();
         assert!(gpu.reason("upscaler", "dlss", &v).is_some());
-        gpu.installed.push(("d4r", Some("Présent".into())));
+        gpu.installed.push(("d4r", Some("Installed".into())));
         assert_eq!(gpu.reason("upscaler", "dlss", &v), None);
         assert!(gpu.reason("frame_generator", "dlss", &v).is_some());
     }

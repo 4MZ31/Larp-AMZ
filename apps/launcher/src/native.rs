@@ -32,9 +32,9 @@ pub fn choose(folder: bool) -> Result<Option<PathBuf>> {
             let mut options = picker.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
             if folder {
                 options |= FOS_PICKFOLDERS;
-                picker.SetTitle(w!("Dossier contenant game_scarlett_master.exe"))?;
+                picker.SetTitle(w!("Choose the folder containing game_scarlett_master.exe"))?;
             } else {
-                picker.SetTitle(w!("Importer un profil LARP AMZ"))?;
+                picker.SetTitle(w!("Import a LARP AMZ profile"))?;
             }
             picker.SetOptions(options)?;
             if let Err(e) = picker.Show(None) {

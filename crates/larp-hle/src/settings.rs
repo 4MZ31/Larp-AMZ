@@ -367,12 +367,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Language => {
-            const LANG_TAGS: [&str; 11] =
-                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
-            let tag = match value {
-                Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
-                _ => None,
-            };
+            let tag = SETTINGS
+                .iter()
+                .find(|s| s.target == Target::Language)
+                .and_then(|s| s.choices.iter().find(|c| Some(c.value) == value))
+                .map(|c| c.text);
             larp_core::i18n::set_language(tag);
         }
         Target::Field { .. } | Target::OutputSize { .. } => {}
