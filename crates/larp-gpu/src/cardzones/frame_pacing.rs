@@ -3,6 +3,48 @@ use std::collections::VecDeque;
 
 const MINUTE_US: u64 = 60_000_000;
 
+// Sample only on the report worker. The end-of-run calculation needs a
+// cumulative CPU counter, not CPU time spent preparing GPU submissions.
+#[cfg(windows)]
+fn benchmark_process(window: u64) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut start, mut end, mut kernel, mut user) = (zero, zero, zero, zero);
+    let mut memory = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: pseudo-handle for this process and valid, sized outputs.
+    let (times_ok, memory_ok) = unsafe {
+        let process = GetCurrentProcess();
+        (
+            GetProcessTimes(process, &mut start, &mut end, &mut kernel, &mut user) != 0,
+            K32GetProcessMemoryInfo(process, &mut memory, memory.cb) != 0,
+        )
+    };
+    let micros =
+        |t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) / 10;
+    let cpu_us = times_ok.then(|| micros(kernel) + micros(user));
+    let threads = std::thread::available_parallelism().ok().map(|n| n.get());
+    let ram_mib = memory_ok.then_some(memory.WorkingSetSize >> 20);
+    tracing::info!(window, cpu_us, threads, ram_mib, "Benchmark process");
+}
+
+fn benchmark_samples(window: u64, intervals_us: &[u32]) {
+    // Disjoint raw samples allow exact slowest tails across the
+    // selected windows, including 0.01% lows on long benchmarks.
+    tracing::info!(window, values_us = ?intervals_us, "Benchmark frame intervals");
+    #[cfg(windows)]
+    benchmark_process(window);
+}
+
 #[derive(Default)]
 pub(super) struct FramePacing {
     minute: VecDeque<u32>,
@@ -48,6 +90,9 @@ impl FramePacing {
             window, captured_unix_us, intervals_lost, samples, ge_50ms, ge_100ms, ge_250ms,
             ge_500ms, "Frame pacing: interval counts"
         );
+        if std::env::var_os("LARP_BENCH_DIR").is_some() {
+            benchmark_samples(window, intervals_us);
+        }
         self.add(intervals_us, intervals_lost);
         let Some([low, low_tenth, longest]) =
             crate::overlay::perf::frame_lows(self.minute.iter().map(|&us| us as f32 / 1_000.0))
@@ -70,6 +115,32 @@ impl FramePacing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn benchmark_log_preserves_every_interval_and_process_counter() {
+        let name = format!("larp-bench-{}.log", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let file = std::fs::File::create_new(&path).unwrap();
+        let dispatch = larp_core::logging::file_dispatch(file);
+        let mut intervals = [16_667; 300];
+        intervals[299] = 123_456;
+        tracing::dispatcher::with_default(&dispatch, || benchmark_samples(7, &intervals));
+        drop(dispatch);
+        let log = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(log.contains(&format!(
+            "Benchmark frame intervals window=7 values_us={intervals:?}"
+        )));
+        #[cfg(windows)]
+        for field in [
+            "Benchmark process window=7",
+            "cpu_us=",
+            "threads=",
+            "ram_mib=",
+        ] {
+            assert!(log.contains(field), "Missing {field}");
+        }
+    }
 
     #[test]
     fn thresholds_are_inclusive_and_ignore_missing_intervals() {

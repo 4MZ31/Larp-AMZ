@@ -50,6 +50,38 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     replacements();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        benchmark_package();
+    }
+}
+
+/// Stage a clean package overlay alongside the executable on Windows builds.
+/// Only repository assets are eligible. Never copy a live profile or a session.
+fn benchmark_package() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/windows-radeon");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let package = out.ancestors().nth(3).unwrap().join("windows-radeon");
+    for name in [
+        "benchmark.cmd",
+        "benchmark.md",
+        "bin/launch.ps1",
+        "bin/benchmark.py",
+        "bin/bench_session.py",
+        "bin/bench_report.py",
+        "bin/prologue.csv",
+        "bin/prologue-us.csv",
+        "bin/benchmark.ini",
+    ] {
+        let input = source.join(name);
+        let output = package.join(name);
+        println!("cargo:rerun-if-changed={}", input.display());
+        println!("cargo:rerun-if-changed={}", output.display());
+        let bytes = std::fs::read(&input).unwrap_or_else(|e| panic!("{}: {e}", input.display()));
+        if std::fs::read(&output).ok().as_ref() != Some(&bytes) {
+            std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+            std::fs::write(&output, bytes).unwrap_or_else(|e| panic!("{}: {e}", output.display()));
+        }
+    }
 }
 
 /// A replacement's stage names and dxc's target profiles.

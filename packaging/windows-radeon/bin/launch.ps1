@@ -7,7 +7,8 @@
 # The shader cache, the
 # game's saves and settings, and the log stay there too: cache\, data\, logs\play.log (written anew at
 # each launch). Detailed GPU timings use logs\gpu-timings.log.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Dred, [switch]$NoMipPrecreate)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Dred, [switch]$NoMipPrecreate,
+      [switch]$Benchmark, [switch]$Check)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -65,6 +66,14 @@ $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'auto'
 $env:LARP_TRAINER = '1'
 if ($opt['fsr_fg_version'] -ne 'default') { $env:LARP_FSR_FG_VERSION = $opt['fsr_fg_version'] }
+if ($Benchmark -or $Check) {
+    if (-not $Benchmark -or $Intro -or $Dred) { throw 'Use benchmark.cmd without -Intro or -Dred.' }
+    $bench = @('--stream-budget', $opt['stream_budget'])
+    if ($SeriesS) { $bench += '--series-s' }
+    if ($Check) { $bench += '--check' }
+    & python -E -s -B -u (Join-Path $bin 'benchmark.py') @bench
+    exit $LASTEXITCODE
+}
 # Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
 # $env:LARP_MFG_UNLOCKER = '1'
 # $env:LARP_HDR = '1'

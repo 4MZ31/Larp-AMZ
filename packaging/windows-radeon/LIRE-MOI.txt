@@ -1,20 +1,16 @@
-Larp-AMZ v0.0.8 for Windows x64 | Radeon v19 preview
+Larp-AMZ 0.1.1 for Windows x64
 
-Unpack the complete archive to a new writable directory. Open the Larp-AMZ v0.0.8 folder. Run configure.cmd and enter the directory containing your own game_scarlett_master.exe. Run series-x.cmd for Series X or series-s.cmd for Series S. Both launchers use the same executable. Shader and pipeline preparation can take time on the first launch.
+Open LARP-AMZ.exe. Select the folder containing your own game_scarlett_master.exe,
+choose Series X or Series S, then click Jouer (Play). The interface is in French.
 
-The preset requests FSR 4.1.2 Native at 2560 x 1440, a 60 FPS target, frame generation off and motion blur off. Set display_monitor = default in options.ini for automatic placement. Press F10 for graphics settings and F9 for performance data.
+On a fresh installation, decline experimental menu discovery. A test PC restarted
+during one such run and separately during compilation. The cause is unknown.
+Normal play records known pipelines. On later launches, use Preparer et jouer
+(Prepare and play) to process the saved catalog. Verifier (Verify) never opens the game.
 
-On native Windows Radeon, v19 can create streamed textures on storage workers. A failed early allocation can be retried on demand. The v18 change to shared upload memory is also included.
+Back up your saves before upgrading. Keep the data and cache folders from your
+previous installation. F10 opens settings and F9 shows performance information.
+The series-x.cmd and series-s.cmd scripts are available as fallbacks.
 
-For a comparison, start PowerShell in this folder. Run .\series-x.cmd for normal operation and .\series-x.cmd -NoMipPrecreate to disable early placement for one session. Series S supports the same switch. The two modes share settings and cache. Warm up before repeating the same route. Look for stutters, delayed textures and visual changes.
-
-After a normal exit, save logs for the default run or logs-no-precreate for the control. Keep play.log and gpu-timings.log, plus play.log.err if present. A new run overwrites that mode's logs. Record the GPU, driver, profile and time of any issue. Remove personal information before sharing excerpts. In-game performance and stability still need testing.
-
-Optional d4r model M support requires a separate download. Run preparer-d4r.cmd to prepare the model on your PC, then select DLSS in F10. For optional RedDuke support, obtain the upstream RedDuke 1.4.1 package, copy OptiScaler/dlss5nr to bin/dlss5nr, replace its dlss5nr_runtime.dll with options/redduke/dlss5nr_runtime.dll and enable neural rendering in F10. These optional paths are experimental.
-
-Release notes and downloads
-https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.0.8
-
-Source and frame pacing guide
-https://github.com/4MZ31/Larp-AMZ/tree/v0.0.8
-https://github.com/4MZ31/Larp-AMZ/blob/v0.0.8/packaging/windows-radeon/frame-pacing.md
+Read README.md for the full changes since v0.0.8 and benchmark instructions.
+https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.1.1

@@ -131,6 +131,23 @@ enum Command {
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
     },
+    /// Replay known pipeline recipes on this GPU without running the title.
+    Precompile {
+        exe: PathBuf,
+        /// Check manifest coverage and blob integrity without compiling.
+        #[arg(long, conflicts_with = "rebuild")]
+        verify: bool,
+        /// Recreate known PSOs without using or deleting previous blobs.
+        #[arg(long)]
+        rebuild: bool,
+        /// Same profile and startup options as run. The catalog spans both consoles.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        stream_budget: Option<u64>,
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        card_budget: Option<u64>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -143,6 +160,9 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// Launcher progress and cancellation during a dedicated LARP_PRELOAD run.
+        #[arg(long, requires = "execute")]
+        prep_progress: bool,
         /// The console model the title sees (device type, memory). Without
         /// it, the one chosen in the settings menu, else Series X.
         #[arg(long, value_enum)]
@@ -250,11 +270,16 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
+        Command::Precompile { exe, verify, rebuild, console, stream_budget, card_budget } => {
+            run::menu_choices(&exe, stream_budget, card_budget);
+            run::precompile(&exe, console, verify, rebuild)
+        }
         Command::Run {
             exe,
             unimplemented,
             strict,
             execute,
+            prep_progress,
             console,
             stream_budget,
             card_budget,
@@ -277,6 +302,9 @@ fn main() -> Result<()> {
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            if prep_progress {
+                larp_gpu::pipeline::preparation::bootstrap()?;
+            }
             if let Some(host) = host {
                 advisor::check(heap);
                 mods::load_all(host);
@@ -391,6 +419,18 @@ fn show_config() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn precompile_modes_and_bootstrap_are_explicit() {
+    let parse = |args: &[&str]| Cli::try_parse_from(["larp"].into_iter().chain(args.iter().copied()));
+    assert!(parse(&["precompile", "title.exe", "--console", "series-s", "--verify"]).is_ok());
+    assert!(parse(&["precompile", "title.exe", "--console", "series-x", "--rebuild"]).is_ok());
+    assert!(parse(&["precompile", "title.exe", "--verify", "--rebuild"]).is_err());
+    assert!(parse(&["precompile", "title.exe", "--execute"]).is_err());
+    assert!(parse(&["run", "title.exe", "--prep-progress"]).is_err());
+    assert!(parse(&["run", "title.exe", "--execute", "--prep-progress"]).is_ok());
 }
 
 #[cfg(test)]

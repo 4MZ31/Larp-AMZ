@@ -1,16 +1,15 @@
-Larp-AMZ v0.0.8 (Radeon v19) | Windows x64 preview
-Public source https://github.com/4MZ31/Larp-AMZ/tree/v0.0.8
-SHA-256 bin/larp.exe f899f9e5cbc892b9feeb4a6f39ac04438bc585d250c17ddf6755868a4ed2bc8a
-Rust 1.98.1 | cargo build --locked --offline --release -j 1 -p larp | LTO disabled | build paths remapped
-FSR 4.1.2 Native | 2560 x 1440 | 60 FPS target | Frame generation OFF | Motion blur OFF
-XeSS SDK 3.0.2 · XeSS-FG 1.3.1.78 · XeLL 1.3.2.10
-Both launchers enable LARP_GPU_STAGE_TIMES, LARP_GPU_PASS_TIMES and LARP_GPU_LIGHTING_TIMES.
-Default: early placement of streamed textures on native Windows Radeon when the memory budget allows.
-Control: add -NoMipPrecreate to either launcher to disable early placement for one run.
-Shared upload memory improvements from v18 are active in both modes.
+Larp-AMZ 0.1.1 | Windows x64
+Public source https://github.com/4MZ31/Larp-AMZ/tree/v0.1.1
+Release https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.1.1
+Open LARP-AMZ.exe. See README.md for setup, migration and known limitations.
+Toolchain Rust 1.98.1 x86_64-pc-windows-msvc, locked release builds, LTO disabled, build paths remapped.
+Both Series profiles use bin/larp.exe. The launcher and CLI report version 0.1.1.
+Default preset 2560 x 1440, FSR Native, 60 FPS target, frame generation off, motion blur off.
+Shader and pipeline cache impact from v0.0.8 is NONE. The fast lookup table is specific to the executable.
+Driver safeguards, including the Radeon glass prepass exclusions, remain active.
+DRED is off by default. See docs/launcher-settings.md and docs/precompile.md.
+Optional d4r components are installed separately. No game files or player data are included.
+SHA-256 LARP-AMZ.exe bc8d2a0203e76e6c7b02596917367eebc2a3039272a640b8e8880071891778d9
+SHA-256 bin/larp.exe e538ce6e16095ddc2534cd91e36584271c4b647b30ad9466ab6651cd4dd86e90
 SHA-256 bin/lighting-unit-w.gs.dxil d7268096efebccd96529ee993ef5bcfd01fbe00d7e2c7164ef97b5baea0d56e5
 SHA-256 bin/radeon/lighting-unit-w.gs.dxil d7268096efebccd96529ee993ef5bcfd01fbe00d7e2c7164ef97b5baea0d56e5
-Shader and pipeline cache keys remain unchanged from v0.0.7.
-Save logs/ for normal runs and logs-no-precreate/ for control runs before the next launch of each mode.
-Both profiles request Windows display 1 by default. DRED is off unless -Dred is supplied.
-This preview still needs in-game testing for performance, image quality and stability.

@@ -4,6 +4,31 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+/// Use the same title settings, cache roots and replacement tree as a real
+/// launch. No title image is mapped and no game code or mod is executed.
+pub fn precompile(exe: &Path, console: Option<Console>, verify: bool, rebuild: bool) -> Result<()> {
+    use larp_gpu::pipeline::preparation::{self, Mode};
+    anyhow::ensure!(exe.is_file(), "missing title executable: {}", exe.display());
+    let cfg = larp_core::Config::load()?;
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    let series_s = console.map_or_else(
+        || larp_hle::settings::chosen_console(&settings) == Some(true),
+        |console| console == Console::SeriesS,
+    );
+    larp_hle::console::set(if series_s { larp_hle::console::Console::SeriesS } else { larp_hle::console::Console::SeriesX });
+    open_graphics_caches(&cfg, &settings)?;
+    preparation::replay(if verify { Mode::Verify } else if rebuild { Mode::Rebuild } else { Mode::Prepare })
+}
+
+fn open_graphics_caches(cfg: &larp_core::Config, settings: &Path) -> Result<()> {
+    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(cfg, settings)?);
+    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -43,9 +68,7 @@ pub fn run(
         keep.as_deref(),
     ));
     let images = cfg.cache_subdir("images")?;
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
-    // Our replacement shaders, before the title starts.
-    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    open_graphics_caches(&cfg, &settings)?;
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = larp_loader::load(&prepared, &images)?;

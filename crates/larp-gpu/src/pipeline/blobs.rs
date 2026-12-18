@@ -95,6 +95,8 @@ type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
+    /// Dedicated offline rebuild only. Old entries survive failed compiles.
+    rebuild: bool,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -174,10 +176,13 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self { entries, rebuild: false, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
     fn on_disk(&self, name: &str) -> bool {
+        if self.rebuild {
+            return false;
+        }
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
@@ -203,7 +208,8 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
-        let store = Store::new(dir, scope, retained_cap_now());
+        let mut store = Store::new(dir, scope, retained_cap_now());
+        store.rebuild = super::preparation::rebuilding();
         if let Some(entries) = &store.entries {
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
         } else {
@@ -487,6 +493,15 @@ pub(crate) fn on_disk(name: &str) -> bool {
     store().is_some_and(|store| store.on_disk(name))
 }
 
+/// Check the payload's length and hash as for a real driver load. No writes.
+pub(super) fn verified(name: &str) -> bool {
+    store().is_some_and(|store| matches!(read(store, name), Found::Blob(_)))
+}
+
+pub(super) fn persistence_failures() -> u64 {
+    COUNTS.write_failed.load(Relaxed) + COUNTS.blob_failed.load(Relaxed)
+}
+
 /// `make`'s result and whether it was passed over: with `warming`, a
 /// pipeline [`pipeline`] is asked for on this thread
 /// meanwhile is not created if its entry is on disk or queued for the
@@ -700,7 +715,7 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let found = store.map_or(Found::Absent, |store| read(store, name));
+    let found = store.filter(|s| !s.rebuild).map_or(Found::Absent, |store| read(store, name));
     super::make::latency::lookup(began.elapsed());
     let (found, replace) = match found {
         Found::Blob(blob) => {
@@ -747,7 +762,7 @@ fn pipeline_in<T>(
         }
         Found::Absent => {
             COUNTS.absent.fetch_add(1, Relaxed);
-            ("no blob".to_owned(), false)
+            ("no blob".to_owned(), store.is_some_and(|s| s.rebuild))
         }
         Found::Damaged => {
             COUNTS.damaged.fetch_add(1, Relaxed);
@@ -832,6 +847,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         replace,
     }) {
         pending.remove(name);
+        COUNTS.write_failed.fetch_add(1, Relaxed);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
 }

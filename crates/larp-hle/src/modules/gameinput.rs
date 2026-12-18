@@ -25,6 +25,8 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod benchmark;
+pub use benchmark::tick as benchmark_tick;
 mod haptics;
 mod taps;
 mod playstation;
@@ -887,8 +889,8 @@ impl Hub {
     }
 
     /// A hub over the host's input, polled from now on.
-    fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source);
+    fn start() -> &'static Hub {
+        let hub = benchmark::open().unwrap_or_else(|| Hub::new(script::wrap(host())));
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
@@ -928,6 +930,10 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
+        if benchmark::poll(self) {
+            stats::polled();
+            return;
+        }
         let (pads, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
@@ -1091,7 +1097,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(Hub::start);
 
 type This = *const Object;
 type Out = *mut *const c_void;

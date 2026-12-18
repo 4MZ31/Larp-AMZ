@@ -1050,6 +1050,15 @@ pub(crate) struct ListedRead {
     pub(crate) without_shader: u64,
 }
 
+impl ListedRead {
+    /// The player can recover a torn append on the next save. Offline
+    /// preparation must surface that condition and leave both files intact.
+    pub(super) fn incomplete_files(&self) -> u64 {
+        let incomplete = |file, whole| u64::from(matches!(file, FileFingerprint::Present { len, .. } if len != whole));
+        incomplete(self.fingerprints.list, self.whole) + incomplete(self.fingerprints.shaders, self.shaders_whole)
+    }
+}
+
 /// Reads the stored containers and the list in `dir`, hands each record whose
 /// shaders all resolve to `hand` as a `Pending`, and keys every record for the
 /// first save. An error other than a missing file is returned.
@@ -1630,6 +1639,19 @@ mod seed_tests {
             std::fs::write(dir.join(QUADS_FILE), "q1\n\nq2\n").unwrap();
             std::fs::write(dir.join(DRAWN_FILE), "d1\n").unwrap();
         }
+    }
+
+    #[test]
+    fn precompile_reports_torn_files_and_missing_shaders_without_repairing_them() {
+        let dir = temp_dir("precompile");
+        assert_eq!(read_listed(&dir, Arc::new).unwrap().incomplete_files(), 0);
+        write_catalog(&dir, true);
+        let before = list_bytes_in(&dir).unwrap();
+        let read = read_listed(&dir, Arc::new).unwrap();
+        assert_eq!(read.incomplete_files(), 2);
+        assert_eq!(read.without_shader, 1);
+        assert_eq!(list_bytes_in(&dir).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,0 +1,28 @@
+[package]
+name = "larp-launcher"
+description = "Native Windows launcher for LARP AMZ"
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "LARP-AMZ"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
+larp-core.workspace = true
+larp-game.workspace = true
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem",
+    "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Registry",
+    "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell",
+    "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Gaming_Input",
+] }
+
+[lints]
+workspace = true

@@ -159,6 +159,31 @@ fn await_persistence(store: &Store, blob: &[u8]) {
 }
 
 #[test]
+fn precompile_rebuild_bypasses_the_existing_blob_and_replaces_it_only_on_success() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let mut store = disk(&scratch.0, A);
+    assert!(!driver.request(&store, BLOB_A, false));
+    await_persistence(&store, BLOB_A);
+    store.rebuild = true;
+    let failed = pipeline_in::<()>(
+        Some(&store), PSO, "graphics",
+        |cached| {
+            assert!(cached.is_none());
+            Err(E_INVALIDARG.into())
+        },
+        |_| panic!("no blob on failure"),
+    );
+    assert!(failed.is_err());
+    await_persistence(&store, BLOB_A);
+    assert!(!driver.request(&store, BLOB_B, true));
+    await_persistence(&store, BLOB_B);
+    let next = disk(&scratch.0, A);
+    assert!(!driver.request(&next, BLOB_B, false));
+    driver.assert_calls(&[Call::Compiled, Call::Compiled, Call::Accepted(BLOB_B)]);
+}
+
+#[test]
 fn resident_warmup_materializes_a_graphics_blob_that_default_warmup_skips() {
     use super::super::make::Pending;
 

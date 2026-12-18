@@ -10,12 +10,6 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".larp-root";
 
-/// The source tree this binary was compiled from.
-fn compiled_workspace_root() -> PathBuf {
-    // crates/larp-core -> workspace root
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
@@ -32,22 +26,11 @@ pub enum PolicyError {
 
 /// Returns `Ok` only if `path` is outside every larp source tree.
 ///
-/// `path` does not have to exist yet. Two checks are made:
-/// 1. it is not below the source tree this binary was built from;
-/// 2. none of its ancestors contains the [`ROOT_MARKER`] file (catches
-///    other clones/copies of the repository).
+/// `path` does not have to exist yet. Checking every resolved ancestor for
+/// [`ROOT_MARKER`] covers the build tree and other clones alike, without
+/// embedding the builder's absolute workspace path in distributed binaries.
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
-
-    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
-        && root.join(ROOT_MARKER).is_file()
-        && resolved.starts_with(&root)
-    {
-        return Err(PolicyError::InsideRepo {
-            path: path.to_path_buf(),
-            root,
-        });
-    }
 
     for ancestor in resolved.ancestors() {
         if ancestor.join(ROOT_MARKER).is_file() {
@@ -114,4 +97,18 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[test]
+fn marker_protects_the_root_and_uncreated_descendants_of_another_checkout() {
+    let root = std::env::temp_dir().join(format!("larp-marker-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let marker = root.join(ROOT_MARKER);
+    std::fs::write(&marker, b"").unwrap();
+    for path in [root.clone(), root.join("cache").join("pipelines")] {
+        assert!(matches!(ensure_outside_repo(&path), Err(PolicyError::InsideRepo { .. })));
+    }
+    assert!(ensure_outside_repo(&root.with_extension("sibling")).is_ok());
+    std::fs::remove_file(marker).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }

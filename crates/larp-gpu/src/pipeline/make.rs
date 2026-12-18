@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 use super::Shader;
 
 mod anticipate;
+pub mod preparation;
 pub(super) mod latency;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -1375,7 +1376,11 @@ fn bump(p: &Arc<Pending>) {
 /// it did.
 fn claim(p: &Pending) -> bool {
     let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    queue.claim(p, false).is_some()
+    if queue.claim(p, false).is_none() {
+        return false;
+    }
+    HERE_NOW.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 /// Gives the first live draw a warmed graphics pipeline without first
@@ -1396,14 +1401,12 @@ fn claim_released_warm(p: &Pending) -> bool {
         return false;
     }
     let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    match queue.claim(p, true) {
-        Some(true) => {
-            count_queued();
-            true
-        }
-        Some(false) => true,
-        None => false,
+    let Some(new) = queue.claim(p, true) else { return false };
+    if new {
+        count_queued();
     }
+    HERE_NOW.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
@@ -1414,9 +1417,8 @@ fn claim_released_warm(p: &Pending) -> bool {
 /// Its creation is counted towards the in-play split
 /// ([`super::blobs::in_play`]).
 fn make_here(p: &Pending) {
-    HERE_NOW.fetch_add(1, Ordering::Relaxed);
     super::blobs::in_play(|| p.make());
-    HERE_NOW.fetch_sub(1, Ordering::Relaxed);
+    HERE_NOW.fetch_sub(1, Ordering::Release);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
 }
@@ -1971,6 +1973,9 @@ fn progress() {
                 }
             }
             let waiting = WAITING.load(Ordering::Relaxed);
+            if preparation::bootstrapping() {
+                preparation::report_bootstrap();
+            }
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
@@ -1980,6 +1985,12 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                    if preparation::bootstrapping() {
+                        preparation::end_bootstrap();
+                        // Work appeared after this tick had sampled the queue.
+                        empty_since = None;
+                        continue;
+                    }
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
@@ -2182,6 +2193,8 @@ fn live_mesh(p: &Pending) -> bool {
 }
 
 struct Queue {
+    /// Only a dedicated discovery process can close the queue, just before exit.
+    closed: bool,
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
     /// lane in the order queued: largest shaders first took a quarter
@@ -2195,6 +2208,7 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
+            closed: false,
             compute_queued: VecDeque::new(),
             live_mesh: VecDeque::new(),
             queued: VecDeque::new(),
@@ -2210,6 +2224,9 @@ impl Queue {
     }
 
     fn push_ordered(&mut self, p: &Arc<Pending>, priority: u8, prefer_mesh: bool) -> Option<bool> {
+        if self.closed {
+            return None;
+        }
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -2230,6 +2247,9 @@ impl Queue {
     /// Claims a queued job, or a released warmed job for a live draw.
     /// Reports whether the claim adds a new job to the waiting counter.
     fn claim(&self, p: &Pending, allow_released: bool) -> Option<bool> {
+        if self.closed {
+            return None;
+        }
         let state = p.queue_state.load(Ordering::Relaxed);
         let new = match state {
             QUEUED | REQUESTED => false,
@@ -2241,6 +2261,27 @@ impl Queue {
         // old maker slot. This claim belongs to the title thread.
         p.maker.store(0, Ordering::Release);
         Some(new)
+    }
+
+    /// The empty check and closure must be one transaction with respect to
+    /// push and claim. Only a cancelled run may leave queued work behind.
+    fn close_for_discovery(&mut self, waiting: u64, cancelled: bool) -> bool {
+        if waiting != 0 && !cancelled {
+            return false;
+        }
+        self.closed = true;
+        true
+    }
+
+    /// Publish ownership before releasing QUEUE. A discovery run closing
+    /// the queue can now account for a worker even before its driver call.
+    fn reserve(&mut self, worker: usize, busy: &AtomicU64) -> Option<Arc<Pending>> {
+        if self.closed {
+            return None;
+        }
+        let p = self.pop(worker)?;
+        busy.fetch_add(1, Ordering::Relaxed);
+        Some(p)
     }
 
     /// The next pipeline for worker `worker` to make, marked as being made
@@ -2280,9 +2321,15 @@ fn start(p: &Arc<Pending>, priority: u8, prior: bool) {
         return;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+        {
+            let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.closed || p.queue_state.swap(MAKING, Ordering::Relaxed) != NOT_QUEUED {
+                return;
+            }
+            HERE_NOW.fetch_add(1, Ordering::Relaxed);
         }
+        p.make();
+        HERE_NOW.fetch_sub(1, Ordering::Release);
         return;
     }
     let prefer_mesh = priority == QUEUED && (prior || live_mesh(p));
@@ -2306,7 +2353,7 @@ fn count_queued() {
 fn next(worker: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
+        if let Some(p) = queue.reserve(worker, &BUSY) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -2751,7 +2798,6 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 set_own_thread_priority(normal);
             });
             let began = Instant::now();
-            BUSY.fetch_add(1, Ordering::Relaxed);
             {
                 // Cleared however `make` ends: no stale maker for a waiter
                 // to raise. If the compiler crashes in here this thread never
@@ -2760,7 +2806,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 let _compile = Compile::begin(slot, &p);
                 p.make();
             }
-            BUSY.fetch_sub(1, Ordering::Relaxed);
+            BUSY.fetch_sub(1, Ordering::Release);
             // Raised by a waiter: only the worker sets itself back, at its
             // next pipeline ([`after_made`]).
             raised = after_made(lock, mark, raised);
@@ -2895,6 +2941,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("named in LARP_LEAVE_OUT");
     }
     if amd_glass_left_out(shaders) {
+        if preparation::bootstrapping() {
+            preparation::BOOTSTRAP_AMD_EXCLUDED.fetch_add(1, Ordering::Relaxed);
+        }
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
     }
     None
@@ -3339,7 +3388,7 @@ fn lost(slot: usize) {
     }
     // The crashed worker never comes back from its compile: drop its busy
     // and worker counts before replacing it, and count its queue slot done.
-    BUSY.fetch_sub(1, Ordering::Relaxed);
+    BUSY.fetch_sub(1, Ordering::Release);
     WORKERS.fetch_sub(1, Ordering::Relaxed);
     finished();
     // Each crashed worker stays parked with what the driver allocated for
@@ -3682,6 +3731,26 @@ mod tests {
         assert_eq!(queue.claim(&claimed, false), Some(false));
         assert_eq!(queue.push(&wanted, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["wanted", "compute", "mesh", "other"]);
+    }
+
+    #[test]
+    fn precompile_closing_queue_counts_claims_and_blocks_new_ones() {
+        let mut queue = Queue::new();
+        let busy = AtomicU64::new(0);
+        let [a, b] = [pending("compute", "a"), pending("vertex", "b")];
+        queue.push(&a, QUEUED);
+        queue.push(&b, QUEUED);
+        assert!(Arc::ptr_eq(&queue.reserve(0, &busy).unwrap(), &a));
+        assert!(!queue.close_for_discovery(2, false));
+        assert!(!queue.closed);
+        assert!(queue.close_for_discovery(2, true));
+        assert!(Queue::new().close_for_discovery(0, false));
+        assert_eq!(busy.load(Ordering::Acquire), 1);
+        assert!(queue.reserve(1, &busy).is_none());
+        assert_eq!(queue.claim(&b, false), None);
+        assert_eq!(queue.push(&b, REQUESTED), None);
+        assert_eq!(b.queue_state.load(Ordering::Relaxed), QUEUED);
+        assert_eq!(busy.load(Ordering::Acquire), 1);
     }
 
     #[test]
