@@ -1,7 +1,30 @@
-"""Use only complete title Present windows before the player takes the wheel."""
+"""Use complete title Present windows through the recorded end of the boat run."""
 from datetime import datetime
 from pathlib import Path
 import re
+
+from bench_session import BOAT, FIRST_MOVE, LAST_RELEASE
+
+
+def cache_reuse(folder: Path):
+    """Split cumulative process counters at tick zero. No lookups means no rate."""
+    log = (folder / "play.log.err").read_text(encoding="utf-8", errors="replace")
+    readings = re.findall(r"benchmark: cache (start|end) shaders=(\d{1,16})/(\d{1,16}) "
+                          r"pipelines=(\d{1,16})/(\d{1,16})\b", log)
+    if [r[0] for r in readings] != ["start", "end"]:
+        return None
+    before, after = ([int(x) for x in r[1:]] for r in readings)
+    replay = [b - a for a, b in zip(before, after)]
+    if min(replay) < 0:
+        return None
+
+    def rate(reused, compiled):
+        total = reused + compiled
+        return dict(reused=reused, total=total,
+                    percent=round(100 * reused / total, 2) if total else None)
+
+    return {name: dict(shaders=rate(*values[:2]), pipelines=rate(*values[2:]))
+            for name, values in (("startup", before), ("replay", replay))}
 
 
 def _bounds(folder):
@@ -16,13 +39,13 @@ def _bounds(folder):
         return round(t.timestamp() * 1_000_000)
 
     start = stamp("benchmark: started")
-    stop = stamp("benchmark: handoff")
+    stop = stamp("benchmark: end of inputs")
     if start >= stop or "benchmark: failed" in log:
         raise ValueError("Invalid benchmark")
     return start, stop
 
 
-def progression(folder: Path, title: str, times: dict) -> dict:
+def progression(folder: Path, title: str, times: dict, *, configured=False) -> dict:
     """Check independent signs of progress. Never read or copy save payloads."""
     start, _ = _bounds(folder)
     saves = folder / "data" / title / "saves"
@@ -39,16 +62,33 @@ def progression(folder: Path, title: str, times: dict) -> dict:
                 return dict(version=int(version[1]), elapsed_us=us)
         return None
 
-    # The reference updated Player at 10057 and the mission save at 24913.
-    # Both fall inside long neutral spans. Compare with this run's times.
-    player = committed("Player", 4, 1, 12587)
-    mission = committed("SARC0015", 2, 22822, 31304)
+    # Both checkpoints fall inside neutral spans. Compare with this run's times.
+    player = None if configured else committed("Player", 4, 1, FIRST_MOVE)
+    mission = committed("SARC0015", 2, LAST_RELEASE, BOAT - 1)
+    if mission is None:
+        try:
+            elapsed = int((folder / "second-mission-us.txt").read_text(encoding="ascii")) - start
+        except (FileNotFoundError, ValueError):
+            elapsed = -1
+        if times[LAST_RELEASE] <= elapsed < times[BOAT - 1]:
+            mission = dict(version=2, elapsed_us=elapsed)
     failures = []
-    if not player:
+    result = dict(player=player, mission=mission, failures=failures)
+    # The second save replaces the first. Only the monitor that saw v1
+    # and received the engine acknowledgement writes this timestamp.
+    try:
+        elapsed = int((folder / "first-mission-us.txt").read_text(encoding="ascii")) - start
+    except (FileNotFoundError, ValueError):
+        elapsed = -1
+    if times[1] <= elapsed < times[FIRST_MOVE]:
+        result["first_mission"] = dict(version=1, elapsed_us=elapsed)
+    else:
+        failures.append("first mission save missing or out of sequence")
+    if not configured and not player:
         failures.append("initial player profile not confirmed")
     if not mission:
         failures.append("second mission save missing or out of sequence")
-    return dict(player=player, mission=mission, failures=failures)
+    return result
 
 
 def _reports(lines):

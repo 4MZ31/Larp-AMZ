@@ -489,6 +489,30 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+struct BenchmarkObserver {
+    active: &'static AtomicBool,
+    sample: fn(Camera),
+}
+
+impl BenchmarkObserver {
+    fn observe(&self, d: &Dispatched, read: impl FnOnce() -> Option<Camera>) {
+        if self.active.load(Relaxed)
+            && let Some(camera) = benchmark_camera(d, read)
+        {
+            (self.sample)(camera);
+        }
+    }
+}
+
+static BENCHMARK_CAMERA_OBSERVER: OnceLock<BenchmarkObserver> = OnceLock::new();
+
+/// Register once for a benchmark without frame generation. The observer runs
+/// on the upscaler recording thread and must not block, panic or call the GPU.
+/// A sample describes a recorded view, not a presented frame or player pose.
+pub fn set_benchmark_camera_observer(active: &'static AtomicBool, sample: fn(Camera)) {
+    let _ = BENCHMARK_CAMERA_OBSERVER.set(BenchmarkObserver { active, sample });
+}
+
 /// Asks each generator whether it is there, and keeps the answers for
 /// [`offered`]: NGX, once [`crate::dlss::prepare`] made it ready, and AMD's
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:
@@ -1149,6 +1173,91 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<Arc<
 /// (`crate::cardzones`).
 pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth and motion vectors";
 
+fn benchmark_camera(d: &Dispatched, read: impl FnOnce() -> Option<Camera>) -> Option<Camera> {
+    if d.title_reset || !d.fov.is_finite() || !d.planes.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let camera = read()?;
+    View::from_dispatch(&camera, d.planes, d.fov, d.depth_inverted)?;
+    Some(camera)
+}
+
+#[cfg(test)]
+mod benchmark_camera_tests {
+    use super::{AtomicBool, BenchmarkObserver, Camera, Dispatched, benchmark_camera};
+
+    fn sample() -> (Dispatched, Camera) {
+        let camera = Camera {
+            matrix: [
+                [1., 0., 0., 0.],
+                [0., 1., 0., 0.],
+                [0., 0., 1., 0.],
+                [2., 3., 4., 1.],
+            ],
+            near: 0.1,
+            far: 500.,
+            fov_degrees: 60.,
+            aspect: 16. / 9.,
+        };
+        let dispatch = Dispatched {
+            depth: std::ptr::null(),
+            vectors: std::ptr::null(),
+            render: [2560, 1440],
+            upscale: [2560, 1440],
+            vectors_scale: [1., 1.],
+            jitter: [0., 0.],
+            reset: false,
+            title_reset: false,
+            planes: [camera.far, camera.near],
+            fov: camera.fov_degrees.to_radians(),
+            depth_inverted: true,
+            vectors_jittered: false,
+            vectors_at_output: false,
+        };
+        (dispatch, camera)
+    }
+
+    #[test]
+    fn inactive_benchmark_never_reads_the_viewport() {
+        static INACTIVE: AtomicBool = AtomicBool::new(false);
+        let observer = BenchmarkObserver {
+            active: &INACTIVE,
+            sample: |_| panic!("unexpected sample"),
+        };
+        observer.observe(&sample().0, || panic!("unexpected read"));
+    }
+
+    #[test]
+    fn reads_only_matching_views_without_gpu_resources() {
+        let (mut d, c) = sample();
+        assert_eq!(benchmark_camera(&d, || Some(c)).unwrap().matrix, c.matrix);
+        assert!(benchmark_camera(&d, || None).is_none());
+        d.planes.swap(0, 1);
+        d.depth_inverted = false;
+        assert!(benchmark_camera(&d, || Some(c)).is_some());
+        d.fov *= 0.5;
+        assert!(benchmark_camera(&d, || Some(c)).is_none());
+        d.fov *= 2.;
+        d.planes[1] *= 2.;
+        assert!(benchmark_camera(&d, || Some(c)).is_none());
+    }
+
+    #[test]
+    fn skips_scene_cuts_and_invalid_inputs() {
+        let (mut d, mut c) = sample();
+        d.title_reset = true;
+        assert!(benchmark_camera(&d, || panic!("read on cut")).is_none());
+        d.title_reset = false;
+        c.matrix[3][0] = f32::NAN;
+        assert!(benchmark_camera(&d, || Some(c)).is_none());
+        c.matrix[3][0] = 0.;
+        c.matrix[1] = c.matrix[0];
+        assert!(benchmark_camera(&d, || Some(c)).is_none());
+        d.planes[0] = f32::INFINITY;
+        assert!(benchmark_camera(&d, || panic!("invalid planes")).is_none());
+    }
+}
+
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
@@ -1157,6 +1266,11 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     if SR_IMPORT.get().0 != 0 { held(&CAPTURES).activity.evaluated += 1; }
     xess_input_conventions(d.depth_inverted, d.vectors_jittered);
     if generated_each() == 0 && !((crate::slfg::live() || xess_selected()) && asked() != 0) {
+        // The camera source depends on this thread's viewport. Observe it
+        // here, before any resource lookup, copy, barrier or fence.
+        if let Some(observer) = BENCHMARK_CAMERA_OBSERVER.get() {
+            observer.observe(d, || CAMERA_SOURCE.get().and_then(|read| read()));
+        }
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1437,6 +1551,15 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        Self::from_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    fn from_dispatch(
+        camera: &Camera,
+        planes: [f32; 2],
+        dispatch_fov: f32,
+        depth_inverted: bool,
+    ) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1459,9 +1582,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
         let to_world = [
@@ -1480,7 +1603,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))

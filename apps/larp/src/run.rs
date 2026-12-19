@@ -19,12 +19,72 @@ pub fn precompile(exe: &Path, console: Option<Console>, verify: bool, rebuild: b
         |console| console == Console::SeriesS,
     );
     larp_hle::console::set(if series_s { larp_hle::console::Console::SeriesS } else { larp_hle::console::Console::SeriesX });
-    open_graphics_caches(&cfg, &settings)?;
+    open_graphics_caches(&cfg, title.id, None)?;
     preparation::replay(if verify { Mode::Verify } else if rebuild { Mode::Rebuild } else { Mode::Prepare })
 }
 
-fn open_graphics_caches(cfg: &larp_core::Config, settings: &Path) -> Result<()> {
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(cfg, settings)?);
+/// Select only graphics paths here. Never use the installation's data directory
+/// to initialize the benchmark's player, storage, menu or graphics preset.
+fn graphics_cache_paths(
+    session: &larp_core::Config,
+    title_id: u32,
+    installation: Option<&Path>,
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let shared = installation.map(|root| larp_core::Config {
+        cache_dir: root.join("cache"),
+        data_dir: root.join("data"),
+        ..Default::default()
+    });
+    let cfg = shared.as_ref().unwrap_or(session);
+    let settings = cfg
+        .data_dir
+        .join(format!("{title_id:08X}"))
+        .join("settings.ini");
+    // An explicit installation uses its own settings, never a cache override
+    // inherited from the shell that started the benchmark.
+    let env = if shared.is_none() {
+        std::env::var_os("LARP_PIPELINE_CACHE_DIR")
+    } else {
+        None
+    };
+    // Resolve junctions and the existing parent of a new cache before creating
+    // anything. The benchmark archives its entire active folder on exit.
+    let check = |dir: &Path| -> Result<()> {
+        use larp_core::policy::resolve;
+        // An unavailable drive is handled by cache_dir_at's usual fallback.
+        if let Some(root) = installation
+            && let Ok(dir) = resolve(dir)
+        {
+            let work = std::env::var_os("LARP_BENCH_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| root.join("benchmarks/active"));
+            for protected in [&cfg.data_dir, &work, &work.with_file_name("runs")] {
+                anyhow::ensure!(
+                    !dir.starts_with(resolve(protected)?),
+                    "choose a graphics cache outside player data and benchmark sessions: {}",
+                    dir.display()
+                );
+            }
+        }
+        Ok(())
+    };
+    check(&cfg.cache_dir.join("shaders"))?;
+    let shaders = cfg.cache_subdir("shaders")?;
+    let pipelines = pipelines_dir(cfg, &settings, env.as_deref(), check)?;
+    Ok((shaders, pipelines))
+}
+
+fn open_graphics_caches(
+    cfg: &larp_core::Config,
+    title_id: u32,
+    installation: Option<&Path>,
+) -> Result<()> {
+    let (shaders, pipelines) = graphics_cache_paths(cfg, title_id, installation)?;
+    if installation.is_some() {
+        println!("shared shaders  {}", shaders.display());
+        println!("shared PSOs     {}", pipelines.display());
+    }
+    larp_hle::modules::d3d12x::use_shader_cache(shaders, pipelines);
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     Ok(())
 }
@@ -34,6 +94,7 @@ pub fn run(
     unimplemented: Unimplemented,
     strict: bool,
     execute: bool,
+    graphics_cache_from: Option<&Path>,
     console: Option<Console>,
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
@@ -68,7 +129,7 @@ pub fn run(
         keep.as_deref(),
     ));
     let images = cfg.cache_subdir("images")?;
-    open_graphics_caches(&cfg, &settings)?;
+    open_graphics_caches(&cfg, title.id, graphics_cache_from)?;
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = larp_loader::load(&prepared, &images)?;
@@ -318,15 +379,20 @@ pub fn run(
 /// the title starts), else the cache's `pipelines`. A folder asked for that
 /// is inside the source tree or cannot be made is said once, and the
 /// cache's is used.
-fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
+fn pipelines_dir(
+    cfg: &larp_core::Config,
+    settings: &Path,
+    env: Option<&std::ffi::OsStr>,
+    check: impl Fn(&Path) -> Result<()>,
+) -> Result<std::path::PathBuf> {
     use larp_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
     let setting = larp_hle::settings::layer_value(settings, "pipeline_cache_dir");
-    let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
-    if let Some((dir, from)) = pipelines_override(env.as_deref(), setting.as_deref()) {
+    if let Some((dir, from)) = pipelines_override(env, setting.as_deref()) {
         let by = match from {
             PipelinesFrom::Env => "LARP_PIPELINE_CACHE_DIR".to_owned(),
             PipelinesFrom::Settings => format!("pipeline_cache_dir in {}", settings.display()),
         };
+        check(&dir)?;
         match cache_dir_at(&dir) {
             Ok(dir) => {
                 let fixed = from == PipelinesFrom::Env && pipelines_override(None, setting.as_deref()).is_some();
@@ -343,6 +409,7 @@ fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::
             ),
         }
     }
+    check(&cfg.cache_dir.join("pipelines"))?;
     cfg.cache_subdir("pipelines")
 }
 
@@ -365,6 +432,65 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod graphics_cache_tests {
+    use super::graphics_cache_paths;
+    use std::fs;
+
+    #[test]
+    fn benchmark_shares_only_graphics_and_honours_the_installed_pipeline_folder() {
+        let root = std::env::temp_dir().join(format!("larp-bench-cache-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let session = larp_core::Config {
+            cache_dir: root.join("benchmarks/cache"),
+            data_dir: root.join("benchmarks/active/data"),
+            ..Default::default()
+        };
+        let paths = || graphics_cache_paths(&session, 0x7952987A, Some(&root)).unwrap();
+        let expected = (root.join("cache/shaders"), root.join("cache/pipelines"));
+        assert_eq!(paths(), expected);
+        let catalog = expected.1.join("created-pipelines.bin");
+        fs::write(&catalog, b"prepared").unwrap();
+        let settings = root.join("data/7952987A/settings.ini");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let custom = root.join("custom pipelines");
+        let ini = format!("[layer]\npipeline_cache_dir = \"{}\"\n", custom.display());
+        let bytes: Vec<u8> = "\u{feff}"
+            .encode_utf16()
+            .chain(ini.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        fs::write(&settings, &bytes).unwrap();
+        assert_eq!(paths(), (expected.0.clone(), custom));
+        assert_eq!(fs::read(&settings).unwrap(), bytes);
+        for folder in [
+            "data/7952987A/saves",
+            "benchmarks/active",
+            "benchmarks/runs/old",
+        ] {
+            let protected = root.join(folder).join("uncreated");
+            fs::write(
+                &settings,
+                format!("[layer]\npipeline_cache_dir = {}\n", protected.display()),
+            )
+            .unwrap();
+            assert!(graphics_cache_paths(&session, 0x7952987A, Some(&root)).is_err());
+            assert!(!protected.exists());
+        }
+        let invalid = root.join("invalid");
+        fs::write(&invalid, b"not a directory").unwrap();
+        fs::write(
+            &settings,
+            format!("[layer]\npipeline_cache_dir = {}\n", invalid.display()),
+        )
+        .unwrap();
+        assert_eq!(paths(), expected);
+        assert_eq!(fs::read(catalog).unwrap(), b"prepared");
+        assert!(!session.cache_dir.exists() && !session.data_dir.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 }
 

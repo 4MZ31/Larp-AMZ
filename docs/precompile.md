@@ -21,6 +21,14 @@ The game records pipeline descriptions, shader containers and requested quad-mas
 
 The cache location follows [the engine settings](environment-variables.md), including `LARP_PIPELINE_CACHE_DIR` and the layer's `pipeline_cache_dir`. A disk cache requires a known native adapter, driver and PIX mode. Disabling disk blobs or missing that identity prevents a durable offline build. The warm manifest also depends on the executable, translator settings, D3D12 modules, replacements and environment. A manifest miss does not discard translations or compatible PSO blobs. Ordinary play still creates live device objects and may compile newly observed pipelines.
 
+## Benchmark reuse
+
+The benchmark passes `run --graphics-cache-from <installation>` for both setup checks and playback. Only the shader folder and pipeline folder come from that installation. The engine reads the installation's `pipeline_cache_dir` using the same settings reader and fallback as normal play. An explicit installation takes precedence over an inherited pipeline directory. The benchmark keeps its own profile, saves, image cache and DirectStorage cache.
+
+Keep shared cache folders outside player data, the active benchmark session and archived runs. The benchmark rejects these locations, including paths that reach them through a junction.
+
+Pipeline lookup ignores session-specific paths, controller overrides and benchmark telemetry. It still checks the effective blob directory, GPU, driver, PIX mode, executable, translation settings, replacements and D3D12 runtime. **Precompile** once after changing executables to refresh the lookup table. A successful setup check confirms paths and loading. It does not measure reuse or start the game.
+
 ## Progress and interruption
 
 The child writes flushed lines on standard output. Ignore other lines, capture standard error separately and require both a terminal event and process status zero. A nonzero status indicates failure even if progress had reached the last recipe.

@@ -9,18 +9,15 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use timeline::Replay;
 
 const MAGIC: &[u8] = b"LARPPAD1";
 const LIMIT: usize = 1_000_000;
-const REFERENCE_TICKS: usize = 36_842;
-// 14.83 seconds before handoff in the last neutral stretch, allowing for
-// SDL startup (up to 10 seconds) and a native USB rescan (2 seconds).
-const DISCOVERY_TICK: usize = 30_800;
-// Full v20.1 input stream including the LARPPAD1 header.
-const REFERENCE_BLAKE3: &str = "4bce6d8662f3ae8295d5ab774a2184fae73b8c94696910290a1561e655108917";
+const REFERENCE_TICKS: usize = 32_966;
+// Full input stream including the LARPPAD1 header.
+const REFERENCE_BLAKE3: &str = "1706a4b82c257a89cca0b636d642f316feb28da410dbc09d3419c81fa0cd617a";
 const PRESS: Duration = Duration::from_millis(250);
 const MENU_RETRY: Duration = Duration::from_secs(2);
 const MENU_REST: Duration = Duration::from_millis(250);
@@ -141,10 +138,57 @@ fn write_pads(mut out: impl Write, pads: &[PadState]) -> io::Result<()> {
     out.flush()
 }
 
+// The upscaler and simulation run on different threads. Never block either
+// one or read the title's camera from the simulation thread. A frame's view
+// is evidence of camera motion, not proof of the player's coordinates.
+struct ViewSample {
+    tick: usize,
+    age_us: u64,
+    position: [f32; 3],
+    forward: [f32; 3],
+}
+
+type ViewSlot = Mutex<Option<(Instant, larp_gpu::dlssfg::Camera)>>;
+static LAST_VIEW: ViewSlot = Mutex::new(None);
+static OBSERVE_VIEW: AtomicBool = AtomicBool::new(false);
+
+fn observe_view(view: larp_gpu::dlssfg::Camera) {
+    if OBSERVE_VIEW.load(Ordering::Relaxed)
+        && let Ok(mut slot) = LAST_VIEW.try_lock()
+    {
+        *slot = Some((Instant::now(), view));
+    }
+}
+
+fn take_view(slot: &ViewSlot, tick: usize, now: Instant) -> Option<ViewSample> {
+    let (at, view) = slot.try_lock().ok()?.take()?;
+    let age = now.checked_duration_since(at)?;
+    if age > Duration::from_millis(150) {
+        return None;
+    }
+    Some(ViewSample {
+        tick,
+        age_us: age.as_micros() as u64,
+        position: [0, 1, 2].map(|i| view.matrix[3][i]),
+        forward: [0, 1, 2].map(|i| -view.matrix[2][i]),
+    })
+}
+
+fn write_views(mut out: impl Write, views: &[ViewSample]) -> io::Result<()> {
+    writeln!(out, "tick,age_us,x,y,z,forward_x,forward_y,forward_z")?;
+    for v in views {
+        let [x, y, z] = v.position;
+        let [dx, dy, dz] = v.forward;
+        writeln!(out, "{},{},{x},{y},{z},{dx},{dy},{dz}", v.tick, v.age_us)?;
+    }
+    out.flush()
+}
+
 #[derive(Default)]
 struct Run {
     dir: PathBuf,
     replay: Option<Replay>,
+    configured: bool,
     // The control thread sets go / stop. Only polling starts a menu press.
     go: bool,
     stop: bool,
@@ -155,6 +199,7 @@ struct Run {
     start: Option<Instant>,
     applied: Vec<PadState>,
     frames: Vec<(u64, u64)>,
+    views: Vec<ViewSample>,
 }
 
 impl Run {
@@ -180,6 +225,7 @@ impl Run {
             _ => return Err(io::Error::other("expected record or replay mode")),
         };
         Ok(Self {
+            configured: replay.is_some() && dir.join("configured").is_file(),
             dir,
             replay,
             ..Self::default()
@@ -197,7 +243,8 @@ impl Run {
     }
 
     fn request_menu(&mut self, command: &str) {
-        if self.replay.is_none() || self.press.is_none() || self.start.is_some() {
+        if self.configured || self.replay.is_none() || self.press.is_none() || self.start.is_some()
+        {
             return;
         }
         let mut fields = command.split_ascii_whitespace();
@@ -229,7 +276,7 @@ impl Run {
             return PadState::default();
         }
         let elapsed = time.duration_since(*self.press.get_or_insert(time));
-        if self.replay.is_some() {
+        if self.replay.is_some() && !self.configured {
             // Menus precede the recording. Keep the first press as the sole
             // start barrier, even if a later confirmation overlaps tick zero.
             if let Some(menu) = &mut self.menu_next {
@@ -237,8 +284,8 @@ impl Run {
             }
             return confirmation(elapsed);
         }
-        // The first confirmation can lead to more prompts before gameplay.
-        // Overlay it on a copy, keeping the physical sample for the first tick.
+        // Configured replays and recordings need just one start press.
+        // Only recording samples physical controls. Preserve them for tick zero.
         let mut pad = self.physical.unwrap_or_default();
         if elapsed < PRESS {
             pad.buttons |= A;
@@ -259,6 +306,11 @@ impl Run {
             let Some(pad) = recording.next(time) else {
                 return Ok(false);
             };
+            let active = recording.in_active_leg();
+            OBSERVE_VIEW.store(active, Ordering::Relaxed);
+            if active && let Some(view) = take_view(&LAST_VIEW, self.frames.len(), time) {
+                self.views.push(view);
+            }
             pad
         } else {
             let pad = self
@@ -306,93 +358,24 @@ impl Run {
             }
             source.flush()?;
         }
-        write_pads(create("inputs.bin")?, &self.applied)
+        write_pads(create("inputs.bin")?, &self.applied)?;
+        if !self.views.is_empty()
+            && let Err(e) = create("views.csv").and_then(|out| write_views(out, &self.views))
+        {
+            tracing::warn!("benchmark: camera diagnostics unavailable: {e}");
+        }
+        Ok(())
     }
 }
 
 struct Session {
     hub: &'static Hub,
     run: Mutex<Option<Run>>,
-    discover: AtomicBool,
-    prepared: Once,
-    handed_off: OnceLock<Instant>,
-    restore: Once,
-}
-
-impl Session {
-    fn new(hub: &'static Hub, run: Option<Run>) -> Self {
-        Self {
-            hub,
-            run: Mutex::new(run),
-            discover: AtomicBool::new(false),
-            prepared: Once::new(),
-            handed_off: OnceLock::new(),
-            restore: Once::new(),
-        }
-    }
-
-    fn handoff(&self) {
-        self.handed_off.get_or_init(|| {
-            tracing::info!("benchmark: handoff");
-            Instant::now()
-        });
-    }
-
-    fn prepare_player(&self, source_tick: usize) {
-        if source_tick >= DISCOVERY_TICK {
-            self.discover.store(true, Ordering::Release);
-        }
-    }
-
-    // Keep the existing devices, callbacks and reading history. Opening the
-    // host backend (including SDL discovery) must not stall the update thread.
-    fn player_controls(
-        &self,
-        open: impl FnOnce() -> Box<dyn Source>,
-        discard_motion: impl FnOnce(),
-    ) -> bool {
-        if self.handed_off.get().is_none() && !self.discover.load(Ordering::Acquire) {
-            return false;
-        }
-        self.prepared.call_once(|| {
-            let mut source = open();
-            // The first XInput poll also starts asynchronous PlayStation HID
-            // discovery. Never publish its (usually empty) initial snapshot.
-            let _ = source.pad(0);
-            *lock(&self.hub.source) = source;
-        });
-        if self.handed_off.get().is_none() {
-            return false;
-        }
-        self.restore.call_once(|| {
-            discard_motion();
-            let rumbler = lock(&self.hub.source).rumbler();
-            for pending in &self.hub.rumble {
-                pending.store(0, Ordering::Relaxed);
-            }
-            *lock(&self.hub.rumbler) = rumbler;
-        });
-        true
-    }
 }
 
 static SESSION: OnceLock<Session> = OnceLock::new();
 
-fn wait_until(
-    deadline: Instant,
-    mut clock: impl FnMut() -> Instant,
-    mut sleep: impl FnMut(Duration),
-) {
-    loop {
-        let remaining = deadline.saturating_duration_since(clock());
-        if remaining.is_zero() {
-            return;
-        }
-        sleep(remaining);
-    }
-}
-
-/// Silent until host discovery. Its rumbler stays installed until handoff.
+/// Replay never opens physical controllers, including during the boat section.
 struct Silent;
 
 impl Source for Silent {
@@ -418,6 +401,7 @@ pub(super) fn open() -> Option<&'static Hub> {
     let record = match &run {
         Ok(run) => {
             if let Some(replay) = &run.replay {
+                larp_gpu::dlssfg::set_benchmark_camera_observer(&OBSERVE_VIEW, observe_view);
                 tracing::info!("benchmark: replay loaded ticks={}", replay.times.len());
                 tracing::info!("benchmark: timing loaded");
             }
@@ -429,7 +413,10 @@ pub(super) fn open() -> Option<&'static Hub> {
         }
     };
     let hub = Hub::new(if record { host() } else { Box::new(Silent) });
-    let session = SESSION.get_or_init(|| Session::new(hub, run.ok()));
+    let session = SESSION.get_or_init(|| Session {
+        hub,
+        run: Mutex::new(run.ok()),
+    });
     if lock(&session.run).is_some() {
         std::thread::spawn(move || {
             let go = dir.join("go");
@@ -471,20 +458,7 @@ pub(super) fn open() -> Option<&'static Hub> {
                         };
                         replay.anchor(&command, Instant::now());
                         if replay.anchored() {
-                            // Reuse this session's control thread. The manual
-                            // clock runs independently of ticks and trace I/O.
-                            let duration = replay.manual_duration();
-                            drop(guard);
-                            let deadline = *session.handed_off.wait() + duration;
-                            wait_until(deadline, Instant::now, std::thread::sleep);
-                            // An earlier window close owns suspension and
-                            // suppresses this callback, including its marker.
-                            lifecycle::end_title(
-                                "benchmark",
-                                Box::new(|| {
-                                    tracing::info!("benchmark: manual finished");
-                                }),
-                            );
+                            // Simulation ticks own the rest of the replay and its shutdown.
                             return;
                         }
                     } else {
@@ -505,16 +479,7 @@ pub(super) fn poll(hub: &Hub) -> bool {
     let Some(session) = SESSION.get() else {
         return false;
     };
-    if session.player_controls(host, super::mouse::discard_motion) {
-        // Continue through the normal Hub::poll path on this very poll.
-        return false;
-    }
-    // A prepared source is reserved for the player, never the replay.
-    let physical = if session.prepared.is_completed() {
-        None
-    } else {
-        lock(&hub.source).pad(0)
-    };
+    let physical = lock(&hub.source).pad(0);
     let events = {
         let mut guard = lock(&session.run);
         let mut state = hub.state();
@@ -595,22 +560,29 @@ pub fn tick() {
             return;
         }
         tracing::info!("benchmark: started");
+        if run.replay.is_some() {
+            larp_gpu::log_benchmark_cache_counts("start");
+        }
     }
     let result = run.step(session.hub, time, frame);
     if matches!(result, Ok(true)) {
         if let Some(replay) = &run.replay {
-            session.prepare_player(*replay.source.last().unwrap());
             if let Some(ticks) = replay.progress() {
                 tracing::info!("benchmark: progress ticks={ticks}");
             }
         }
         return;
     }
+    OBSERVE_VIEW.store(false, Ordering::Relaxed);
     let run = guard.take().unwrap();
     let replay = run.replay.is_some();
-    if !replay || result.is_err() {
-        let _ = publish(session.hub, PadState::default());
+    if replay && result.is_ok() {
+        larp_gpu::log_benchmark_cache_counts("end");
+        tracing::info!("benchmark: end of inputs");
     }
+    // The final sample held for its entire simulation tick. Release it now,
+    // without appending a synthetic neutral reading to the saved trace.
+    let _ = publish(session.hub, PadState::default());
     drop(guard);
     if let Err(e) = result {
         fail(e);
@@ -619,25 +591,48 @@ pub fn tick() {
     let finish = move || {
         let ticks = run.applied.len();
         match run.save() {
-            Ok(()) => tracing::info!("benchmark: complete ticks={ticks}"),
+            Ok(()) => {
+                tracing::info!("benchmark: complete ticks={ticks}");
+                if replay {
+                    tracing::info!("benchmark: replay finished");
+                }
+            }
             Err(e) => tracing::error!("benchmark: failed: {e}"),
         }
     };
-    if replay {
-        // The detached trace owns all automatic samples. Player input cannot
-        // reach it and even a disk failure must leave the title running.
-        session.handoff();
-        if let Err(e) = std::thread::Builder::new().spawn(finish) {
-            tracing::error!("benchmark: failed: cannot start trace writer: {e}");
-        }
-    } else {
-        lifecycle::end_title("benchmark", Box::new(finish));
-    }
+    // As with F8, run the writer exactly once before the process exits.
+    lifecycle::end_title("benchmark", Box::new(finish));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_sample_is_fresh_consumed_once_and_never_waits() {
+        let now = Instant::now();
+        let mut view = larp_gpu::dlssfg::Camera {
+            matrix: [[0.; 4]; 4],
+            near: 0.1,
+            far: 1000.,
+            fov_degrees: 60.,
+            aspect: 1.,
+        };
+        view.matrix[3] = [1., 2., 3., 1.];
+        view.matrix[2] = [0., 1., 0., 0.];
+        let slot = Mutex::new(Some((now, view)));
+        let held = slot.lock().unwrap();
+        assert!(take_view(&slot, 8, now).is_none());
+        drop(held);
+        let sample = take_view(&slot, 9, now + Duration::from_millis(15)).unwrap();
+        assert_eq!(sample.tick, 9);
+        assert_eq!(sample.age_us, 15_000);
+        assert_eq!(sample.position, [1., 2., 3.]);
+        assert_eq!(sample.forward, [0., -1., 0.]);
+        assert!(take_view(&slot, 10, now).is_none());
+        *slot.lock().unwrap() = Some((now, view));
+        assert!(take_view(&slot, 11, now + Duration::from_millis(151)).is_none());
+    }
 
     #[test]
     fn exact_recording_rejects_bad_lengths_masks_and_axes() {
@@ -803,6 +798,7 @@ mod tests {
         fn drop(&mut self) {
             for name in [
                 "mode.txt",
+                "configured",
                 "inputs.bin",
                 "frames.csv",
                 "source.csv",
@@ -938,6 +934,28 @@ mod tests {
     }
 
     #[test]
+    fn configured_replay_starts_once_after_preload_and_ignores_menu_requests() {
+        let neutral = PadState::default();
+        let mut run = Run {
+            configured: true,
+            replay: Some(Replay::fixture(vec![neutral])),
+            ..Default::default()
+        };
+        let t = Instant::now();
+        assert_eq!(run.menu_pad(t, false), neutral);
+        run.go = true;
+        assert_eq!(run.menu_pad(t, true), neutral);
+        let ready = t + MENU_RETRY;
+        assert_eq!(run.menu_pad(ready, false).buttons, A);
+        run.request_menu("1 2");
+        assert!(run.menu_next.is_none());
+        for delay in [PRESS, MENU_RETRY, MENU_RETRY * 2] {
+            assert_eq!(run.menu_pad(ready + delay, false), neutral);
+        }
+        assert_eq!(run.start_for_tick(ready + PRESS), Some(ready + PRESS));
+    }
+
+    #[test]
     fn replay_menu_retries_do_not_delay_or_contaminate_tick_zero() {
         let hub = connected();
         let neutral = PadState::default();
@@ -983,7 +1001,7 @@ mod tests {
             let replay = run.replay.as_mut().unwrap();
             let us = replay.times[i];
             let time = t + Duration::from_micros(us);
-            for (n, tick) in [12_587, 20_315, timeline::HANDOFF - 1]
+            for (n, tick) in [timeline::FIRST_MOVE, timeline::AIM, timeline::BOAT]
                 .into_iter()
                 .enumerate()
             {
@@ -1048,111 +1066,31 @@ mod tests {
     }
 
     #[test]
-    fn manual_deadline_tracks_handoff_even_without_ticks_and_rechecks_early_wakes() {
-        let session = Session::new(connected(), None);
-        assert!(session.handed_off.get().is_none());
-        session.handoff();
-        let start = *session.handed_off.wait();
-        session.handoff();
-        assert_eq!(session.handed_off.get(), Some(&start));
-        let duration = Duration::from_micros(184_879_948);
-        let deadline = start + duration;
-        let last = Duration::from_nanos(1);
-        let mut clock = [
-            start,
-            start + Duration::from_secs(5),
-            deadline - last,
-            deadline,
-        ]
-        .into_iter();
-        let mut waits = Vec::new();
-        wait_until(deadline, || clock.next().unwrap(), |d| waits.push(d));
-        assert_eq!(waits, [duration, duration - Duration::from_secs(5), last]);
-        assert_eq!(clock.next(), None);
-        wait_until(deadline, || deadline + last, |_| panic!("already due"));
-    }
-
-    #[test]
-    fn handoff_restores_pad_keys_and_rumble_once_even_if_saving_fails() {
-        use std::sync::Arc;
-
-        struct Player(Arc<AtomicBool>, bool);
-        impl Source for Player {
-            fn pad(&mut self, slot: usize) -> Option<PadState> {
-                if !std::mem::replace(&mut self.1, true) {
-                    // First request starts discovery, before any HID report.
-                    return None;
-                }
-                (slot == 0).then_some(PadState {
-                    buttons: A,
-                    ..Default::default()
-                })
-            }
-            fn keys(&mut self) -> Vec<KeyState> {
-                vec![KeyState {
-                    virtual_key: 32,
-                    ..Default::default()
-                }]
-            }
-            fn rumbler(&self) -> Rumbler {
-                let called = self.0.clone();
-                Box::new(move |slot, low, high| {
-                    assert_eq!((slot, low, high), (0, 1, 2));
-                    called.store(true, Ordering::Relaxed);
-                })
-            }
-        }
-
+    fn replay_keeps_last_held_reading_and_rejects_an_existing_trace() {
         let dir = Scratch::new("replay");
         let hub = connected();
+        let held = PadState {
+            buttons: A,
+            right_trigger: 0.75,
+            ..PadState::default()
+        };
         let mut run = Run {
             dir: dir.0.clone(),
-            replay: Some(Replay::fixture(vec![PadState::default()])),
+            replay: Some(Replay::fixture(vec![PadState::default(), held])),
             ..Default::default()
         };
-        assert!(run.step(hub, Instant::now(), 1).unwrap());
-        assert!(!run.step(hub, Instant::now(), 2).unwrap());
-        let session = Session::new(hub, Some(run));
-        session.prepare_player(DISCOVERY_TICK - 1);
-        assert!(!session.player_controls(|| panic!("host opened too early"), || unreachable!()));
-        session.prepare_player(DISCOVERY_TICK + 1);
-        let called = Arc::new(AtomicBool::new(false));
-        assert!(!session.player_controls(
-            || Box::new(Player(called.clone(), false)),
-            || unreachable!()
-        ));
-        assert!(!session.player_controls(|| panic!("host opened twice"), || unreachable!()));
-        assert!(hub.state().slots[0].connected);
-        assert_eq!(hub.state().slots[0].history.len(), 1);
-        hub.rumble[0].store(super::super::RUMBLE_SET | 3, Ordering::Relaxed);
-        hub.rumble();
-        assert!(!called.load(Ordering::Relaxed));
-        hub.rumble[0].store(super::super::RUMBLE_SET | 3, Ordering::Relaxed);
-        let run = lock(&session.run).take().unwrap();
-        session.handoff();
-        assert!(session.player_controls(|| panic!("host reopened at handoff"), || {}));
-        hub.rumble();
-        assert!(!called.load(Ordering::Relaxed));
-        let pad = lock(&hub.source).pad(0).unwrap();
-        assert_eq!(pad.buttons, A);
-        assert_eq!(lock(&hub.source).keys()[0].virtual_key, 32);
-        publish(hub, pad).unwrap();
-        assert_eq!(run.applied, [PadState::default()]);
-        File::create_new(dir.0.join("frames.csv")).unwrap();
+        let now = Instant::now();
+        assert!(run.step(hub, now, 0).unwrap());
+        run.sample(Some(PadState::default()));
+        assert!(run.step(hub, now + PRESS, 1).unwrap());
+        assert!(!run.step(hub, now + PRESS + PRESS, 2).unwrap());
+        assert_eq!(run.applied.last(), Some(&held));
+        publish(hub, PadState::default()).unwrap();
+        assert_eq!(run.applied.last(), Some(&held));
+        fs::write(dir.0.join("frames.csv"), b"original").unwrap();
         assert!(run.save().is_err());
-        assert!(session.player_controls(|| panic!("host opened twice"), || unreachable!()));
-        assert!(lock(&session.run).is_none());
-        hub.rumble[0].store(super::super::RUMBLE_SET | (1 << 16) | 2, Ordering::Relaxed);
-        hub.rumble();
-        assert!(called.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn handoff_starts_discovery_even_if_a_stall_skipped_the_warmup_poll() {
-        let session = Session::new(connected(), None);
-        session.handoff();
-        assert!(session.player_controls(|| Box::new(Silent), || {}));
-        assert!(session.player_controls(|| unreachable!(), || unreachable!()));
+        assert_eq!(fs::read(dir.0.join("frames.csv")).unwrap(), b"original");
+        assert!(!dir.0.join("inputs.bin").exists());
     }
 
     #[test]
@@ -1201,16 +1139,28 @@ mod tests {
         let timing =
             std::env::var_os("LARP_TEST_PAD_TIMELINE").expect("path to local timeline.bin");
         fs::copy(timing, dir.0.join("timeline.bin")).unwrap();
+        assert!(!dir.run().configured);
+        fs::write(dir.0.join("configured"), b"").unwrap();
         let run = dir.run();
-        assert_eq!(run.replay.as_ref().unwrap().times.len(), REFERENCE_TICKS);
+        assert!(run.configured);
+        let times = &run.replay.as_ref().unwrap().times;
+        assert_eq!(times.len(), REFERENCE_TICKS);
+        assert_eq!(times[timeline::BOAT], 1_059_441_711);
         assert_eq!(
-            run.replay.as_ref().unwrap().manual_duration(),
-            Duration::from_micros(184_879_948)
+            times[REFERENCE_TICKS - 1] - times[timeline::BOAT],
+            56_680_620
         );
         let pads = decode(&bytes).unwrap();
-        assert_eq!(pads[timeline::HANDOFF - 1], PadState::default());
-        assert!(pads[timeline::HANDOFF].right_trigger > 0.);
-        check_replay(run, &bytes, timeline::HANDOFF);
+        let last = pads[timeline::BOAT - 1];
+        assert_eq!(last.buttons, 0);
+        assert_eq!((last.left_trigger, last.right_trigger), (0., 0.));
+        assert!(
+            [last.left_x, last.left_y, last.right_x, last.right_y]
+                .iter()
+                .all(|v| v.abs() <= 0.03)
+        );
+        assert!(pads[timeline::BOAT].right_trigger > 0.);
+        check_replay(run, &bytes, REFERENCE_TICKS);
     }
 
     #[test]

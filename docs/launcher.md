@@ -14,9 +14,15 @@
 
 Choose **Series X** or **Series S** on **Home**, then open **Benchmark**. The benchmark requires Python 3.9 or later on your PATH. **Check setup** verifies the installation and the recorded route without starting the game.
 
-Select **Run benchmark**. The launcher stays open, even when automatic closing is enabled for normal play. The benchmark uses its own settings, saves and cache. It uses the selected console, streaming budget, monitor, FSR frame generation version preference and texture precreation setting. It caps the run at 60 FPS. Leave the controls alone during the automated prologue. At the boat, take control for the last 3 minutes and 5 seconds. This manual section is excluded from scoring.
+To prepare known pipelines first, select **Shaders and pipelines → Precompile**. The benchmark automatically uses the installation's shader and pipeline caches, including the configured pipeline folder. It can add new entries. Save data, the benchmark preset, prepared images and DirectStorage stay separate.
 
-The results appear when the game closes. Review rendered FPS, lows, frame times, stalls, timing coverage and resource use. Missing samples appear as unavailable. If the run fails validation, the launcher shows the reason instead of a score. **Open report folder** opens the current run under `benchmarks/runs`. The console commands in `benchmark.md` still work.
+Select **Run benchmark**. The launcher stays open, even when automatic closing is enabled for normal play. The benchmark uses the selected console, streaming budget, monitor, FSR frame generation version preference and texture precreation setting. It requests borderless fullscreen at a 60 FPS cap without changing the display mode for normal play. Leave the controls untouched. The score includes the recorded boat section. The game closes at the end of the recording.
+
+> **If the character gets stuck in prison**, close the game and restart the benchmark. Your PC hardware and actual frame rate (FPS) can affect the timing of recorded inputs. Discard the interrupted run.
+
+The results appear when the game closes. Review rendered FPS, lows, frame times, stalls, timing coverage and resource use. **Cache reuse** shows reused shader translations and pipeline creations as a fraction of requests during startup and replay. Missing samples appear as unavailable. **Open report folder** opens the current run under `benchmarks/runs`. The console commands in `benchmark.md` still work.
+
+**Not comparable · No score** means the run finished but failed validation. For example, a delay after the prison walk can put the next action outside its timing tolerance. When the checkpoint and measurement checks pass, the launcher shows the observed numbers for diagnosis. These include the delay. Repeat the run before comparing builds. An interrupted replay or a missing report still produces an error.
 
 ## Controls
 

@@ -48,7 +48,36 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 20] = [
+const RUNTIME_ONLY: [&str; 45] = [
+    // The benchmark isolates its saves, replay and non-graphics cache.
+    // Parts::dir still identifies the actual adapter/driver/PIX blob store.
+    "LARP_CACHE_DIR",
+    "LARP_DATA_DIR",
+    "LARP_BENCH_DIR",
+    // Session, window, overlay and controller choices may change which
+    // pipelines are requested, but never the description of a given key.
+    "LARP_NO_MODS",
+    "LARP_TRAINER",
+    "LARP_LANGUAGE",
+    "LARP_FRAME_RATE",
+    "LARP_DISPLAY_MODE",
+    "LARP_BORDERLESS_EXACT",
+    "LARP_STRETCH",
+    "LARP_PERF_OVERLAY",
+    "LARP_NO_ADVISOR",
+    "LARP_PANEL_CORNER",
+    "LARP_PANEL_SCALE",
+    "LARP_PANEL_COLOR",
+    "LARP_PANEL_OPACITY",
+    "LARP_PANEL_SMALL_DETAIL",
+    "LARP_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_DS_TOUCHPAD",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_LIGHTBAR",
+    "LARP_DS_HAPTICS",
+    "LARP_HAPTICS_GAIN_DB",
     "LARP_PRELOAD",
     "LARP_DIAG_SKIP_PIPELINE_PRELOAD",
     "LARP_DISPLAY_MONITOR",
@@ -611,6 +640,61 @@ mod tests {
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    #[test]
+    fn play_and_benchmark_can_read_the_precompiled_manifest() {
+        let common = [("LARP_FSR_PATH", "bin/fsr"), ("LARP_DLSS_PATH", "bin/dlss")];
+        let identity = |vars: &[(&str, &str)]| {
+            let mut p = parts();
+            let env = common.iter().chain(vars);
+            p.env = blob_env(env.map(|&(k, v)| (k.into(), v.into())));
+            p.identity()
+        };
+        let play = [
+            ("LARP_CACHE_DIR", "cache"),
+            ("LARP_DATA_DIR", "data"),
+            ("LARP_TRAINER", "1"),
+            ("LARP_DS_TRIGGERS", "1"),
+            ("LARP_DISPLAY_MODE", "borderless"),
+            ("LARP_PANEL_CORNER", "top-right"),
+            ("LARP_PERF_OVERLAY", "medium"),
+            ("LARP_PANEL_SCALE", "110"),
+            ("LARP_PANEL_COLOR", "violet"),
+            ("LARP_DS_LIGHTBAR", "magenta"),
+            ("LARP_HAPTICS_GAIN_DB", "4"),
+        ];
+        let mut precompile = play.to_vec();
+        precompile.push(("LARP_LANGUAGE", "en"));
+        let benchmark = [
+            ("LARP_CACHE_DIR", "benchmarks/cache"),
+            ("LARP_DATA_DIR", "benchmarks/active/data"),
+            ("LARP_BENCH_DIR", "benchmarks/active"),
+            ("LARP_DISPLAY_MODE", "borderless"),
+            ("LARP_BORDERLESS_EXACT", "1"),
+            ("LARP_NO_MODS", "1"),
+            ("LARP_FRAME_RATE", "60"),
+            ("LARP_CONTROLS", "pad"),
+            ("LARP_PROMPTS", "xbox"),
+            ("LARP_DS_TOUCHPAD", "off"),
+            ("LARP_DS_TRIGGERS", "0"),
+            ("LARP_DS_HAPTICS", "0"),
+        ];
+        let file = encode(&identity(&precompile), vec![(name(1), name(2))]);
+        for vars in [&play[..], &benchmark[..]] {
+            assert_eq!(decode(&file, &identity(vars)).unwrap()[&name(1)], name(2));
+        }
+        for key in [
+            "LARP_SHADER_REPLACE",
+            "LARP_PIPELINE_BLOBS",
+            "LARP_PIPELINE_CACHE_DIR",
+            "VKD3D_CONFIG",
+            "LARP_BENCH_DIR_X",
+        ] {
+            let mut changed = benchmark.to_vec();
+            changed.push((key, "changed"));
+            assert!(decode(&file, &identity(&changed)).is_none(), "{key}");
+        }
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a

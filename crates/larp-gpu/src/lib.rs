@@ -218,3 +218,11 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+/// Two snapshots per replay let the report separate startup from the route.
+/// These counters count translation requests and PSO creations, not unique assets.
+pub fn log_benchmark_cache_counts(phase: &str) {
+    let (hits, misses) = shader_cache::counts();
+    let [compiled, loaded, _, _] = pipeline::host_counts();
+    tracing::info!("benchmark: cache {phase} shaders={hits}/{misses} pipelines={loaded}/{compiled}");
+}

@@ -1,5 +1,30 @@
 use super::*;
 
+fn prison_notice(ui: &mut Ui) -> Response {
+    Frame::new()
+        .fill(WARN.gamma_multiply(0.06))
+        .stroke(Stroke::new(1_f32, WARN.gamma_multiply(0.5)))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.;
+            ui.label(
+                RichText::new("Stuck in prison?")
+                    .font(title(16.))
+                    .color(WARN),
+            );
+            ui.label(
+                "If the character gets stuck against a wall or another obstacle, close the game and restart the benchmark.",
+            );
+            info(
+                ui,
+                "Recorded inputs can fall out of sync depending on your PC hardware and actual frame rate (FPS).",
+            );
+        })
+        .response
+}
+
 impl Launcher {
     pub(super) fn benchmark(&mut self, ui: &mut Ui) {
         let series = if self.p.series_s {
@@ -28,12 +53,14 @@ impl Launcher {
             if mode == Mode::Run {
                 info(
                     ui,
-                    "Leave the controls untouched until the boat. Then take over for 3 minutes and 5 seconds.",
+                    "The boat section plays automatically. Leave the controls untouched until the game closes.",
                 );
                 info(
                     ui,
                     "Keep the launcher open. Results will appear here after the game closes.",
                 );
+                ui.add_space(4.);
+                prison_notice(ui);
             } else {
                 info(
                     ui,
@@ -56,7 +83,7 @@ impl Launcher {
         heading(ui, &format!("Prologue   /   {series}"));
         info(
             ui,
-            "60 FPS cap   ·   Separate saves and cache   ·   Python 3.9 or later",
+            "Borderless fullscreen   ·   60 FPS cap   ·   Separate saves   ·   Python 3.9+",
         );
         ui.add_space(4.);
         ui.add_enabled_ui(self.job.is_none(), |ui| {
@@ -81,23 +108,23 @@ impl Launcher {
             });
         });
         ui.add_space(12.);
-        rule(ui);
+        prison_notice(ui);
         ui.add_space(4.);
         for (step, name, detail) in [
             (
                 "01",
                 "Automatic replay",
-                "Leave the controls untouched. The benchmark follows a recorded route and checks three checkpoints.",
+                "Leave the controls untouched. Three checkpoints keep the replay in sync.",
             ),
             (
                 "02",
-                "Take over at the boat",
-                "Collect three packages with your controller. This final 3:05 is excluded from the score.",
+                "Boat included",
+                "The score includes the recorded boat route. The game closes at the end of the recording.",
             ),
             (
                 "03",
                 "Review results",
-                "The game closes automatically. Return here for frame times, lows, stalls and hardware usage.",
+                "Return here for frame times, lows, stalls, hardware usage and cache reuse.",
             ),
         ] {
             ui.horizontal_top(|ui| {
@@ -112,21 +139,42 @@ impl Launcher {
         }
         info(
             ui,
-            "Change the console on Home. The benchmark uses your monitor, streaming budget, FSR frame generation version and texture precreation preference with its own graphics preset.",
+            "Use Precompile in Shaders and pipelines to prepare known pipelines before a run. The benchmark reuses compatible entries automatically. Change the console on Home.",
         );
     }
 }
 
-fn results(ui: &mut Ui, p: &Report) {
+fn results(ui: &mut Ui, report: &Report) {
     heading(
         ui,
-        &format!("Prologue results   /   {}   ·   Boat excluded", p.console),
+        &format!(
+            "Prologue results   /   {}   ·   Boat included",
+            report.console
+        ),
     );
+    if let Some(reason) = &report.reason {
+        ui.colored_label(WARN, "Not comparable   ·   No score");
+        ui.label(reason);
+        if report.metrics.is_some() {
+            info(
+                ui,
+                "Diagnostic measurements only. Do not compare these numbers with other runs.",
+            );
+        }
+    }
+    let Some(p) = &report.metrics else {
+        info(
+            ui,
+            "No reliable frame measurements available. See result.json for details.",
+        );
+        cache_results(ui, report);
+        return;
+    };
     info(
         ui,
         format!(
             "{} frames in {:.2} s   ·   {:.2}% coverage   ·   {} verified inputs",
-            p.frames, p.seconds, p.coverage, p.ticks
+            p.frames, p.seconds, p.coverage, report.ticks
         ),
     );
     ui.add_space(4.);
@@ -137,7 +185,15 @@ fn results(ui: &mut Ui, p: &Report) {
             .enumerate()
         {
             let col = &mut cols[i];
-            info(col, *label);
+            let diagnostic = report.reason.is_some();
+            info(
+                col,
+                if diagnostic && i == 0 {
+                    "Observed FPS"
+                } else {
+                    *label
+                },
+            );
             let reading = if i == 0 {
                 Some((p.fps, p.frames))
             } else {
@@ -147,7 +203,7 @@ fn results(ui: &mut Ui, p: &Report) {
                 col.label(
                     RichText::new(format!("{fps:.2}"))
                         .font(title(28.))
-                        .color(if i == 0 { ROSE } else { PAPER }),
+                        .color(if i == 0 && !diagnostic { ROSE } else { PAPER }),
                 );
                 info(
                     col,
@@ -196,11 +252,55 @@ fn results(ui: &mut Ui, p: &Report) {
             }
         }
     });
-    if !p.automatic_shutdown {
-        ui.colored_label(
-            WARN,
-            "Automatic shutdown was not confirmed. Only the prologue was scored.",
-        );
-    }
+    cache_results(ui, report);
     ui.add_space(4.);
+}
+
+fn cache_results(ui: &mut Ui, report: &Report) {
+    if let Some(cache) = &report.cache {
+        rule(ui);
+        ui.columns(3, |cols| {
+            for (col, label) in cols.iter_mut().zip(["Cache reuse", "Startup", "Replay"]) {
+                info(col, label);
+            }
+            for (label, values) in ["Shader translations", "Pipeline creations"]
+                .iter()
+                .zip(cache)
+            {
+                cols[0].label(*label);
+                cols[1].label(&values[0]);
+                cols[2].label(&values[1]);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prison_notice_wraps_inside_the_benchmark_column() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let mut heights = Vec::new();
+        for width in [820., 360.] {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let notice = prison_notice(ui);
+                    assert!(
+                        (notice.rect.width() - width).abs() <= 1.,
+                        "{width}: {:?}",
+                        notice.rect
+                    );
+                    heights.push(notice.rect.height());
+                });
+            });
+        }
+        assert!(heights.last().unwrap() > heights.first().unwrap());
+    }
 }

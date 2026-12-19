@@ -1,6 +1,7 @@
 """Verify the shipped prologue without a game, a controller or a GPU."""
 import argparse
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from functools import partial
 import hashlib
 import io
 import json
@@ -18,6 +19,19 @@ sys.path.insert(0, str(PACKAGE / "bin"))
 import benchmark as bench
 import bench_session
 sys.path.pop(0)
+
+FULL_TRACE = """benchmark: replay loaded ticks=32966
+benchmark: timing loaded
+benchmark: started
+benchmark: anchor 1 source_us=325475749
+benchmark: anchor 2 source_us=680111362
+benchmark: anchor 3 source_us=846690928
+benchmark: end of inputs
+title: constraining then suspending (benchmark)
+title: ending (suspended)
+benchmark: complete ticks=32966
+benchmark: replay finished
+"""
 
 
 def write_capture(folder):
@@ -44,7 +58,7 @@ class ReplayTest(unittest.TestCase):
         (root / "bin").mkdir()
         self.exe = root / "bin/larp.exe"
         self.exe.write_bytes(b"benchmark: replay loaded ticks=, benchmark: timing loaded, "
-                             b"benchmark: handoff, benchmark: manual finished")
+                             b"benchmark: end of inputs, benchmark: replay finished")
         self.route = root / "bin/prologue.csv"
         shutil.copyfile(PACKAGE / "bin/prologue.csv", self.route)
         shutil.copyfile(PACKAGE / "bin/prologue-us.csv", root / "bin/prologue-us.csv")
@@ -58,40 +72,46 @@ class ReplayTest(unittest.TestCase):
     def launch(self):
         bench.run(self.args, self.root)
 
-    def simulate(self, command, cwd, folder, env, ticks):
+    def simulate(self, command, cwd, folder, env, ticks, delay_us=0, delay_at=20000):
         self.assertIn("--execute", command)
         self.assertEqual(cwd, self.root)
         self.assertNotIn("LARP_TRAINER", env)
         self.assertNotIn("LARP_INPUT_SCRIPT", env)
         self.assertEqual(env["LARP_FRAME_RATE"], "60")
+        self.assertEqual(env["LARP_DISPLAY_MODE"], "borderless")
+        self.assertEqual(env["LARP_BORDERLESS_EXACT"], "1")
         self.assertNotIn("LARP_DUALSENSE", env)
-        self.assertEqual(Path(env["LARP_PIPELINE_CACHE_DIR"]), self.base / "cache/pipelines")
+        self.assertNotIn("LARP_PIPELINE_CACHE_DIR", env)
+        self.assertEqual(Path(env["LARP_CACHE_DIR"]), self.base / "cache")
+        self.assertEqual(command[command.index("--graphics-cache-from") + 1], str(self.root))
         data = Path(env["LARP_DATA_DIR"]) / bench.TITLE
         self.assertEqual(data, folder / "data" / bench.TITLE)
         self.assertEqual(bench.snapshot(data), {"settings.ini": bench.SETTINGS_SHA256})
         self.assertEqual((folder / "mode.txt").read_bytes(), b"replay")
         (data / "saves").mkdir()
         (data / "saves/new").write_bytes(b"autosave")
-        self.assertEqual(ticks, 36842)
+        self.assertEqual(ticks, 32966)
         self.assertEqual(bench.sha(folder / "replay.bin"),
-                         "989c69996b7ebdd6c759edab8dcb8e4f7f61e7739bc12d3881345100d8df846d")
-        self.assertEqual(bench.HANDOFF, 31305)
-        ticks = bench.HANDOFF
-        (folder / "inputs.bin").write_bytes((folder / "replay.bin").read_bytes()[:8 + ticks * 28])
+                         "c5cfa20a94f39da73e83cc025754a1a07fa993265a9124dc57b7aa4a64530d23")
+        self.assertEqual(bench.BOAT, 31299)
+        shutil.copyfile(folder / "replay.bin", folder / "inputs.bin")
         self.assertEqual(bench.sha(folder / "timeline.bin"), bench.TIMING_SHA256)
         _, times = bench.timeline(self.root / "bin/prologue-us.csv")
         with (folder / "frames.csv").open("w") as out, (folder / "source.csv").open("w") as source:
             out.write("tick,elapsed_us,frame\n")
             source.write("source_tick\n")
             for i in range(ticks):
-                out.write(f"{i},{times[i]},{12 + i // 2}\n")
+                elapsed = times[i] + (delay_us if i >= delay_at else 0)
+                out.write(f"{i},{elapsed},{12 + i // 2}\n")
                 source.write(f"{i}\n")
-        (folder / "play.log.err").write_text(f"benchmark: complete ticks={ticks}\n")
+        (folder / "play.log.err").write_text(FULL_TRACE)
         return nullcontext()
 
     def test_multiple_builds_use_the_original_inputs_and_new_empty_profiles(self):
         before = bench.snapshot(self.data)
         with mock.patch.dict(os.environ, {"LARP_TRAINER": "1", "LARP_INPUT_SCRIPT": "bad",
+                                          "LARP_PIPELINE_CACHE_DIR": "unrelated",
+                                          "LARP_DISPLAY_MODE": "windowed", "LARP_BORDERLESS_EXACT": "0",
                                           "LARP_FRAME_RATE": "30", "LARP_DUALSENSE": "0"}), \
                 mock.patch.object(bench, "execute", self.simulate), \
                 mock.patch.object(bench, "progression", return_value={"failures": []}), \
@@ -109,18 +129,41 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(len({r["build_sha256"] for r in reports}), 2)
         self.assertEqual({r["source_sha256"] for r in reports}, {bench.INPUTS_SHA256})
         for r in reports:
-            self.assertEqual((r["version"], r["scope"]), (3, "prologue_before_boat"))
+            self.assertEqual((r["version"], r["scope"]), (4, "prologue_with_boat"))
+            self.assertEqual(r["graphics_cache"], "installation")
+            self.assertNotIn("diagnostic_metrics", r)
             self.assertEqual((r["source_ticks"], r["automated_source_ticks"], r["ticks"]),
-                             (36842, 31305, 31305))
+                             (32966, 32966, 32966))
             self.assertEqual(r["timing"]["omitted"], 0)
-            self.assertEqual(r["manual_duration_us"], 184879948)
-            self.assertEqual(len(r["timing"]["phases"]), 2)
+            self.assertNotIn("manual_duration_us", r)
+            self.assertTrue(r["automatic_shutdown"])
+            boat = r["timing"]["phases"][2]
+            self.assertEqual((boat["first"], boat["release"], boat["actual_us"]),
+                             (31299, 32965, 56_680_620))
         self.assertEqual(bench.snapshot(self.data), before)
-        self.assertTrue(all(r["comparable"] and r["timing"]["lt_us"] == 10515794 for r in reports))
+        self.assertTrue(all(r["comparable"] and r["timing"]["lt_us"] == 13641356 for r in reports))
+
+    def test_new_take_has_idle_noise_and_a_complete_boat_segment(self):
+        raw = bench.reference(self.route)
+        pads = list(struct.iter_unpack("<I6f", memoryview(raw)[8:]))
+        packed, times = bench.timeline(self.root / "bin/prologue-us.csv")
+        self.assertEqual(hashlib.sha256(packed).hexdigest(),
+                         "5ee8356d7a0067239d61b95bd6dc6ab79791371d0d2635b9773e3add79d00077")
+        self.assertEqual(times[-1], 1_116_122_331)
+        self.assertEqual(times[-1] - times[bench.BOAT], 56_680_620)
+        self.assertEqual(bench_session.MISSION_SAVE_US, 846_690_928)
+        for start, end in [(0, 12538), (17119, 20343), (22708, bench.BOAT)]:
+            neutral = pads[start:end]
+            self.assertTrue(all(not any(p[:3]) for p in neutral))
+            self.assertTrue(0 < max(abs(x) for p in neutral for x in p[3:]) <= .03)
+        self.assertGreater(pads[12538][5], .03)
+        self.assertTrue(0 < pads[bench.BOAT][2] < .03)
+        self.assertGreater(pads[32862][2], 0)
+        self.assertEqual(pads[32863][2], 0)
 
     def test_bad_timing_refused_before_execution(self):
         path = self.root / "bin/prologue-us.csv"
-        path.write_bytes(path.read_bytes().replace(b"8969038", b"8969037", 1))
+        path.write_bytes(path.read_bytes().replace(b"9285766", b"9285765", 1))
         console = io.StringIO()
         with redirect_stdout(console), mock.patch.object(bench, "execute") as game, \
                 self.assertRaisesRegex(ValueError, "timeline differs"):
@@ -157,18 +200,16 @@ class ReplayTest(unittest.TestCase):
         self.assert_archive_marker(console, rejection)
         self.assertIn(f"\nLARP_BENCH_ARCHIVE={rejection.parent.name}\n", console.getvalue())
 
-    def test_summary_and_json_wait_for_shutdown_after_handoff(self):
+    def test_summary_and_json_wait_for_shutdown_after_final_input(self):
         console = io.StringIO()
 
         @contextmanager
-        def game(command, cwd, folder, env, ticks):
-            self.simulate(command, cwd, folder, env, ticks)
+        def game(command, cwd, folder, env, ticks, **kwargs):
+            self.simulate(command, cwd, folder, env, ticks, **kwargs)
             yield
             self.assertNotIn("PROLOGUE RESULTS", console.getvalue())
             self.assertNotIn("LARP_BENCH_ARCHIVE=", console.getvalue())
             self.assertFalse((folder / "result.json").exists())
-            with (folder / "play.log.err").open("a") as log:
-                log.write("benchmark: manual finished\ntitle: ending (suspended)\n")
 
         counters = dict.fromkeys(["cpu_process_pct", "gpu_busy_pct", "vram_local_mib",
                                   "ram_working_set_mib"], dict(mean=41, peak=57))
@@ -195,14 +236,64 @@ class ReplayTest(unittest.TestCase):
             self.launch()
         score.assert_not_called()
         report, = self.base.glob("runs/*/result.json")
-        self.assertFalse(json.loads(report.read_bytes())["comparable"])
+        result = json.loads(report.read_bytes())
+        self.assertFalse(result["comparable"])
+        self.assertIsNone(result["performance"]["rendered_fps"])
+        self.assertNotIn("diagnostic_metrics", result)
+
+    def delayed_run(self, metrics, status=3):
+        console = io.StringIO()
+        errors = io.StringIO()
+        with redirect_stdout(console), redirect_stderr(errors), \
+                mock.patch.object(bench, "arguments", return_value=self.args), \
+                mock.patch.object(bench, "run", partial(bench.run, root=self.root)), \
+                mock.patch.object(bench, "execute", partial(self.simulate, delay_us=160_542_371)), \
+                mock.patch.object(bench, "progression", return_value={"failures": []}), \
+                mock.patch.object(bench, "measure", return_value=metrics):
+            self.assertEqual(bench.main(), status, errors.getvalue())
+        if status == 1:
+            self.assertNotIn("LARP_BENCH_ARCHIVE=", console.getvalue())
+            self.assertIn("cannot archive", errors.getvalue())
+            return
+        self.assertEqual(errors.getvalue(), "")
+        report, = self.base.glob("runs/*/result.json")
+        self.assert_archive_marker(console, report)
+        self.assertFalse((report.parent / "rejected.json").exists())
+        result = json.loads(report.read_bytes())
+        self.assertFalse(result["comparable"])
+        self.assertIsNone(result["performance"]["rendered_fps"])
+        self.assertEqual(result["timing"]["failures"], ["progression drift before tick 20343"])
+        self.assertIn("160.54 s late", result["performance"]["reason"])
+        self.assertIn("NOT COMPARABLE", console.getvalue())
+        return result, console.getvalue()
+
+    def test_prison_delay_preserves_diagnostics_without_awarding_a_score(self):
+        metrics = dict(rendered_fps=30.99, frames=37398, seconds=1206.689, coverage_pct=98.79,
+                       mean_ms=32.266, max_ms=1372.428, ge50=418, ge100=24, ge500=1,
+                       lows={"1%": dict(fps=14.19, frames=374)},
+                       resources=dict.fromkeys(["cpu_process_pct", "gpu_busy_pct",
+                                                "vram_local_mib", "ram_working_set_mib"]))
+        result, output = self.delayed_run(metrics)
+        self.assertEqual(result["diagnostic_metrics"], metrics)
+        self.assertIn("Diagnostic measurements only", output)
+        self.assertIn("30.99", output)
+
+    def test_prison_delay_with_missing_coverage_has_no_diagnostic_numbers(self):
+        result, output = self.delayed_run(dict(rendered_fps=None, reason="Incomplete coverage"))
+        self.assertNotIn("diagnostic_metrics", result)
+        self.assertIn("Incomplete coverage", output)
+        self.assertNotIn("Average rendered FPS", output)
+
+    def test_unarchived_diagnostics_are_a_runner_failure(self):
+        with mock.patch.object(Path, "rename", side_effect=OSError("cannot archive")):
+            self.delayed_run(dict(rendered_fps=None, reason="Incomplete coverage"), status=1)
 
     def test_variable_cadence_keeps_edges_and_rejects_timing_drift(self):
         raw = bench.reference(self.route)
         _, expected = bench.timeline(self.root / "bin/prologue-us.csv")
         # Repeat one tick and omit an interior analogue sample.
-        indices = list(range(bench.HANDOFF))
-        indices[12588] = 12587
+        indices = list(range(bench.TICKS))
+        indices[12539] = 12538
         indices.insert(100, 99)
         def replay():
             (self.root / "source.csv").write_text("source_tick\n" + "".join(f"{i}\n" for i in indices))
@@ -210,84 +301,165 @@ class ReplayTest(unittest.TestCase):
                 raw[8 + 28*i:36 + 28*i] for i in indices))
             return bench.replay_map(self.root, raw, expected, [expected[i] for i in indices])[0]
         self.assertEqual(replay()["failures"], [])
-        indices.append(bench.HANDOFF)
+        # A first camera turn and the two releases must remain visible even
+        # though the physical controller never settles at an exact zero.
+        for edge in (12538, 17119, 22708, 31299, 31330, 32863):
+            original = indices.copy()
+            indices[:] = [i if i != edge else i - 1 for i in original]
+            with self.subTest(edge=edge), self.assertRaisesRegex(ValueError, "controller transition"):
+                replay()
+            indices[:] = original
+        for stop in (bench.BOAT, bench.TICKS - 1):
+            original = indices.copy()
+            indices[:] = [i for i in indices if i < stop]
+            with self.subTest(stop=stop), self.assertRaisesRegex(ValueError, "tick mapping"):
+                replay()
+            indices[:] = original
+        # Corrupt only the source column. The elapsed time stays in range.
+        bad_indices = indices[:-1] + [bench.TICKS]
+        (self.root / "source.csv").write_text("source_tick\n" + "".join(f"{i}\n" for i in bad_indices))
         with self.assertRaisesRegex(ValueError, "tick mapping"):
-            replay()
-        indices.pop()
-        indices[20316] = 20314
+            bench.replay_map(self.root, raw, expected, [expected[i] for i in indices])
+        indices[20344] = 20342
         with self.assertRaisesRegex(ValueError, "controller transition"):
             replay()
-        indices[20316] = 20315
+        indices[20344] = 20343
         replay()
-        late = [expected[i] + (800000 if i >= 20589 else 0) for i in indices]
+        late = [expected[i] + (800000 if i >= 20718 else 0) for i in indices]
         self.assertIn("LT aim duration outside tolerance", bench.replay_map(
             self.root, raw, expected, late)[0]["failures"])
         stuck = [expected[i] + (90_000_000 if i >= 20000 else 0) for i in indices]
-        self.assertIn("progression drift before tick 20315", bench.replay_map(
+        self.assertIn("progression drift before tick 20343", bench.replay_map(
             self.root, raw, expected, stuck)[0]["failures"])
+        late_boat = [expected[i] + (800_000 if i >= 32000 else 0) for i in indices]
+        self.assertIn("timing drift starting at tick 31299", bench.replay_map(
+            self.root, raw, expected, late_boat)[0]["failures"])
+        gap = [expected[i] + (60_000_000 if i >= bench.BOAT else 0) for i in indices]
+        self.assertEqual(bench.replay_map(self.root, raw, expected, gap)[0]["failures"],
+                         ["timing drift at first boat acceleration"])
 
-    def test_old_automatic_shutdown_build_is_rejected(self):
-        self.exe.write_bytes(b"benchmark: replay loaded ticks=, benchmark: timing loaded")
-        with mock.patch.object(bench, "execute") as game, self.assertRaisesRegex(ValueError, "boat"):
+    def test_late_mission_save_keeps_diagnostics_and_identifies_the_delayed_span(self):
+        delay = 143_208_440
+        mission = dict(version=2, elapsed_us=bench_session.MISSION_SAVE_US + 143_154_858)
+        with mock.patch.object(bench, "execute", partial(self.simulate, delay_us=delay, delay_at=29315)), \
+                mock.patch.object(bench, "progression", return_value=dict(failures=[], mission=mission)), \
+                mock.patch.object(bench, "measure", return_value=dict(rendered_fps=30.52)), \
+                mock.patch.object(bench, "summary", return_value=""), \
+                self.assertRaisesRegex(bench.NonComparable, "143.21 s longer"):
+            self.launch()
+        report, = self.base.glob("runs/*/result.json")
+        result = json.loads(report.read_bytes())
+        self.assertFalse(result["comparable"])
+        self.assertIsNone(result["performance"]["rendered_fps"])
+        self.assertEqual(result["diagnostic_metrics"]["rendered_fps"], 30.52)
+        self.assertIn("212.86 s (expected 69.70 s)", result["performance"]["reason"])
+        self.assertEqual(result["timing"]["failures"], ["progression drift before tick 31298"])
+        gap = result["timing"]["neutral"][1]
+        self.assertEqual(gap["mission"]["actual_us"], 212_858_828)
+        self.assertEqual(gap["after_mission"]["actual_us"], 212_777_768)
+
+    def test_last_neutral_poll_counts_even_when_the_source_tick_repeats(self):
+        raw = bench.reference(self.route)
+        _, expected = bench.timeline(self.root / "bin/prologue-us.csv")
+        last = bench.BOAT - 1
+        indices = [*range(bench.BOAT), last, *range(bench.BOAT, bench.TICKS)]
+        (self.root / "source.csv").write_text("source_tick\n" + "".join(f"{i}\n" for i in indices))
+        end = 8 + bench.BOAT * 28
+        (self.root / "inputs.bin").write_bytes(raw[:end] + raw[end - 28:])
+        limit = (expected[last] - expected[22708]) // 10
+        for delay in (limit, limit + 1, 143_208_440):
+            times = expected[:bench.BOAT] + [t + delay for t in expected[last:]]
+            timing, markers = bench.replay_map(self.root, raw, expected, times)
+            self.assertEqual(markers[last], times[bench.BOAT])
+            self.assertEqual(timing["failures"], [] if delay == limit else ["progression drift before tick 31298"])
+
+    def test_old_handoff_build_is_rejected(self):
+        self.exe.write_bytes(b"benchmark: replay loaded ticks=, benchmark: timing loaded, "
+                             b"benchmark: handoff, benchmark: manual finished")
+        with mock.patch.object(bench, "execute") as game, self.assertRaises(ValueError):
             self.launch()
         game.assert_not_called()
 
-    def test_live_handoff_leaves_shutdown_to_game_even_on_scoring_error(self):
+    def test_confirm_trace_requires_full_route_and_normal_exit(self):
         log = self.root / "play.log.err"
+        proc = mock.Mock(returncode=0)
+        proc.poll.return_value = 0
+        log.write_text(FULL_TRACE)
+        bench_session._confirm_trace(proc, self.root, bench.TICKS)
+        lines = FULL_TRACE.splitlines(keepends=True)
+        for marker in lines[-5:]:
+            for replacement in ("", marker * 2):
+                log.write_text(FULL_TRACE.replace(marker, replacement))
+                with self.subTest(marker=marker, replacement=replacement), self.assertRaises(ValueError):
+                    bench_session._confirm_trace(proc, self.root, bench.TICKS)
+        for bad in (FULL_TRACE.replace("end of inputs", "handoff"),
+                    FULL_TRACE.replace("anchor 3", "anchor 2"),
+                    FULL_TRACE.replace(lines[-2] + lines[-1], lines[-1] + lines[-2]),
+                    FULL_TRACE + "benchmark: failed\n"):
+            log.write_text(bad)
+            with self.assertRaises(ValueError):
+                bench_session._confirm_trace(proc, self.root, bench.TICKS)
+        log.write_text(FULL_TRACE)
+        proc.returncode = proc.poll.return_value = 1
+        with self.assertRaises(ValueError):
+            bench_session._confirm_trace(proc, self.root, bench.TICKS)
+
+    def test_watch_waits_for_exit_after_last_input_without_handoff_prompts(self):
+        (self.root / "play.log.err").write_text(
+            "benchmark: started\nbenchmark: progress ticks=30600\n"
+            "benchmark: progress ticks=32400\nbenchmark: end of inputs\n")
         proc = mock.Mock()
-        proc.poll.return_value = None
-        trace = ("benchmark: replay loaded ticks=36842\nbenchmark: timing loaded\n"
-                 "benchmark: started\nbenchmark: anchor 1 source_us=1\n"
-                 "benchmark: anchor 2 source_us=2\nbenchmark: anchor 3 source_us=3\n"
-                 "benchmark: handoff\n")
-
-        def watch(*_):
-            log.write_text(trace)
-            return True
-
-        def flush(_):
-            log.write_text(trace + "benchmark: complete ticks=31000\n")
-
-        with mock.patch.object(bench_session.subprocess, "Popen", return_value=proc), \
-                mock.patch.object(bench_session, "_watch", watch), \
-                mock.patch.object(bench_session.time, "sleep", flush), \
-                mock.patch.object(bench_session, "close_game") as close:
-            with self.assertRaisesRegex(ValueError, "scoring"):
-                with bench_session.execute([], self.root, self.root, {}, 36842):
-                    proc.wait.assert_not_called()
-                    raise ValueError("scoring")
-        proc.wait.assert_called_once_with()
-        proc.kill.assert_not_called()
-        close.assert_not_called()
-
-    def test_watch_returns_at_handoff_without_waiting_for_exit(self):
-        (self.root / "play.log.err").write_text("benchmark: started\nbenchmark: handoff\n")
-        proc = mock.Mock()
-        proc.poll.side_effect = [None, 0]
-        self.assertTrue(bench_session._watch(proc, self.root, bench.TICKS))
-        proc.poll.assert_called_once()
+        proc.poll.side_effect = [None, None, 0]
+        console = io.StringIO()
+        with mock.patch.object(bench_session.time, "sleep"), redirect_stdout(console):
+            bench_session._watch(proc, self.root, bench.TICKS)
+        self.assertEqual(proc.poll.call_count, 3)
+        self.assertNotIn("take over", console.getvalue().lower())
+        self.assertNotIn("controller ready", console.getvalue().lower())
 
     def test_pre_aim_scene_detects_the_delayed_run_without_triggering_on_a_flat_prompt(self):
         values = [2008, 1970, 1669, 780, 4963, 2275, 2027, 2947, 3426, 3285, 6569, 9543]
         def match(samples):
             return bench_session.scene_time([(i * 5.1, x) for i, x in enumerate(samples)])
-        self.assertEqual(match(values), 676114755)
+        self.assertEqual(match(values), 680366362)
+        # Twelve consecutive reports from the newly recorded approach to aiming.
+        current = [2025, 1965, 1748, 795, 4472, 2640, 1967, 2638, 3661, 3292, 5945, 9390]
+        self.assertEqual(match(current), 680_111_362)
         self.assertIsNone(match([2176] + values[:-1]))
         self.assertIsNone(match([4050] * 12))
 
+    def test_pre_aim_scene_refines_a_clipped_match_without_accepting_a_new_scene(self):
+        # Two overlapping reports from the same session, 5.06 s apart.
+        draws = [2132, 2033, 2041, 1313, 1755, 4940, 1589, 2098, 3811, 2792, 3888, 8231, 7553]
+        samples = [(i * 5.06, x) for i, x in enumerate(draws)]
+        first = bench_session.scene_time(samples[:-1])
+        second = bench_session.scene_time(samples[1:])
+        self.assertEqual(first, 676_541_362)
+        self.assertLess(abs(second - first - 5_060_000), 50_000)
+        # A match one full window early must still pass the original screen filter.
+        early = [2169, 2046, 2037, 1757, 772, 4631, 2514, 1988, 2769, 3544, 3242, 6134]
+        self.assertIsNone(bench_session.scene_time([(i * 5.1, x) for i, x in enumerate(early)]))
+
     def test_anchors_require_ordered_commit_and_acknowledgement(self):
         anchors = bench_session._Anchors(self.root)
-        path = self.root / "data/title/saves/user/game/Player~abc/v4.new"
+        saves = self.root / "data/title/saves/user/game"
+        player = saves / "Player~abc/v4"
+        player.mkdir(parents=True)
+        (player / "manifest").write_bytes(b"fixture")
+        path = saves / "SARC0015~abc/v1.new"
         path.mkdir(parents=True)
         (path / "manifest").write_bytes(b"fixture")
         anchors.scan(1)
         self.assertEqual(anchors.sent, 0)
-        path.rename(path.with_name("v4"))
-        anchors.scan(2)
+        path.rename(path.with_name("v1"))
+        stamp = (path.with_name("v1") / "manifest").stat().st_mtime_ns
+        with mock.patch.object(bench_session.time, "time_ns", return_value=stamp):
+            anchors.scan(2)
         self.assertEqual(anchors.sent, 1)
+        self.assertEqual((self.root / "anchor").read_text(), "1 325475749")
         with self.assertRaisesRegex(ValueError, "sequence"):
             anchors.observe("benchmark: anchor 2 source_us=123")
-        anchors.observe("benchmark: anchor 1 source_us=324229536")
+        anchors.observe("benchmark: anchor 1 source_us=325475749")
         self.assertEqual(anchors.accepted, 1)
 
     def test_check_does_not_execute(self):
@@ -296,6 +468,12 @@ class ReplayTest(unittest.TestCase):
         with redirect_stdout(console), mock.patch.object(bench.subprocess, "run") as process:
             self.launch()
             self.assertNotIn("--execute", process.call_args.args[0])
+        cmd = process.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--graphics-cache-from") + 1], str(self.root))
+        self.assertNotIn("LARP_PIPELINE_CACHE_DIR", process.call_args.kwargs["env"])
+        self.assertEqual(process.call_args.kwargs["env"]["LARP_DISPLAY_MODE"], "borderless")
+        self.assertEqual(process.call_args.kwargs["env"]["LARP_BORDERLESS_EXACT"], "1")
+        self.assertEqual(Path(process.call_args.kwargs["env"]["LARP_CACHE_DIR"]), self.base / "cache")
         self.assertFalse(list(self.base.rglob("result.json")))
         log, = self.base.glob("runs/*/check.log")
         self.assert_archive_marker(console, log)
@@ -323,7 +501,7 @@ class ReplayTest(unittest.TestCase):
                 with self.subTest(path=path), self.assertRaises(ValueError):
                     self.launch()
                 path.write_bytes(original)
-            self.route.write_bytes(original.replace(b"12587,", b"12586,", 1))
+            self.route.write_bytes(original.replace(b"12538,", b"12537,", 1))
             with self.assertRaisesRegex(ValueError, "differs"):
                 self.launch()
             self.route.unlink()
@@ -332,8 +510,8 @@ class ReplayTest(unittest.TestCase):
             game.assert_not_called()
 
     def test_controller_mismatch_never_produces_a_score(self):
-        def mismatch(*args):
-            session = self.simulate(*args)
+        def mismatch(*args, **kwargs):
+            session = self.simulate(*args, **kwargs)
             with (args[2] / "inputs.bin").open("r+b") as out:
                 out.seek(8)
                 out.write(b"\x04")
@@ -360,7 +538,7 @@ class ReplayTest(unittest.TestCase):
 
     def test_wait_for_preload_and_watch_native_progress_without_f8(self):
         log = self.root / "play.log.err"
-        log.write_text("benchmark: replay loaded ticks=36842\nbenchmark: ready\n"
+        log.write_text("benchmark: replay loaded ticks=32966\nbenchmark: ready\n"
                        "pipelines: the title gets its input\n")
         proc = mock.Mock(pid=123)
         proc.poll.side_effect = [None, None, None, None, 0]
@@ -372,7 +550,7 @@ class ReplayTest(unittest.TestCase):
 
         with mock.patch.object(bench_session.time, "monotonic", side_effect=[0, 2, 5, 6, 800]), \
                 mock.patch.object(bench_session.time, "sleep", advance):
-            bench_session._watch(proc, self.root, 36842)
+            bench_session._watch(proc, self.root, 32966)
         self.assertTrue((self.root / "go").exists())
         self.assertFalse((self.root / "stop").exists())
 
@@ -380,12 +558,12 @@ class ReplayTest(unittest.TestCase):
         (self.root / "play.log.err").write_text("benchmark: ready\npipelines: the title gets its input\n")
         with mock.patch.object(bench_session.time, "monotonic", side_effect=[0, 2, 5]), \
                 mock.patch.object(bench_session.time, "sleep"), self.assertRaisesRegex(ValueError, "loading"):
-            bench_session._watch(mock.Mock(**{"poll.return_value": None}), self.root, 36842)
+            bench_session._watch(mock.Mock(**{"poll.return_value": None}), self.root, 32966)
         self.assertFalse((self.root / "go").exists())
 
     def test_legal_menu_and_following_pages_are_navigated_before_tick_zero_only(self):
         log = self.root / "play.log.err"
-        log.write_text("benchmark: replay loaded ticks=36842\nbenchmark: ready\n"
+        log.write_text("benchmark: replay loaded ticks=32966\nbenchmark: ready\n"
                        "pipelines: the title gets its input\n")
         # Host reports from the blocked run, then a different menu and gameplay.
         events = [None, 13, 23, 32, 38, 38, 38, 38, "benchmark: menu 1 confirm",
@@ -408,7 +586,7 @@ class ReplayTest(unittest.TestCase):
 
         with mock.patch.object(bench_session.time, "monotonic", side_effect=range(0, 100, 5)), \
                 mock.patch.object(bench_session.time, "sleep", feed):
-            bench_session._watch(proc, self.root, 36842)
+            bench_session._watch(proc, self.root, 32966)
         self.assertEqual(seen, ["1 2"] * 6 + ["2 1"] * 5)
         self.assertFalse((self.root / "menu-next.tmp").exists())
 

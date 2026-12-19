@@ -93,11 +93,11 @@ fn read_output(out: impl Read, mut update: impl FnMut(String)) -> Result<String>
                     marker = Some(name.to_string());
                 } else if [
                     "Prologue ",
-                    "Get your controller",
+                    "Replaying ",
                     "Menu ",
                     "Checkpoint ",
                     "Confirming ",
-                    "Automated prologue",
+                    "Fullscreen replay",
                 ]
                 .iter()
                 .any(|prefix| text.starts_with(prefix))
@@ -129,7 +129,10 @@ pub fn run(
         .context("Cannot start the benchmark. Check your Python 3.9+ installation.")?;
     let marker = read_output(child.stdout.take().unwrap(), update);
     let status = child.wait()?;
-    if !status.success() {
+    // Code 3 is reserved for a completed, archived run with no valid score.
+    // Never recover a report from a crash, setup failure or unrelated run.
+    let diagnostic = mode == Mode::Run && status.code() == Some(3);
+    if !status.success() && !diagnostic {
         let errors = fs::read_to_string(log).unwrap_or_default();
         let reason = errors
             .lines()
@@ -147,7 +150,7 @@ pub fn run(
         );
         return Ok(None);
     }
-    Ok(Some(Report::load(folder, p.series_s)?))
+    Ok(Some(Report::load(folder, p.series_s, !diagnostic)?))
 }
 
 #[cfg(test)]

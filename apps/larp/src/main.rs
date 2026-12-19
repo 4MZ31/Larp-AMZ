@@ -163,6 +163,10 @@ enum Command {
         /// Launcher progress and cancellation during a dedicated LARP_PRELOAD run.
         #[arg(long, requires = "execute")]
         prep_progress: bool,
+        /// Reuse an installation's shader and pipeline caches with a separate
+        /// session profile. Other caches and all save data stay in this session.
+        #[arg(long, value_name = "INSTALLATION")]
+        graphics_cache_from: Option<PathBuf>,
         /// The console model the title sees (device type, memory). Without
         /// it, the one chosen in the settings menu, else Series X.
         #[arg(long, value_enum)]
@@ -280,6 +284,7 @@ fn main() -> Result<()> {
             strict,
             execute,
             prep_progress,
+            graphics_cache_from,
             console,
             stream_budget,
             card_budget,
@@ -314,6 +319,7 @@ fn main() -> Result<()> {
                 unimplemented,
                 strict,
                 execute,
+                graphics_cache_from.as_deref(),
                 console,
                 stream_budget,
                 card_budget,

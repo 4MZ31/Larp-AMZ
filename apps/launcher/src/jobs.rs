@@ -315,8 +315,13 @@ impl Worker {
                 self.send(Event::BenchStatus(line));
             })?;
             if let Some(report) = result {
+                let message = if report.reason.is_some() {
+                    "Benchmark complete · Not comparable · See run details"
+                } else {
+                    "Benchmark complete · Prologue results ready"
+                };
                 self.send(Event::BenchResult(Box::new(report)));
-                return Ok("Benchmark complete · Prologue results ready".into());
+                return Ok(message.into());
             }
             return Ok("Setup verified · The game was not started".into());
         }

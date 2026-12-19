@@ -1,6 +1,6 @@
-"""Replay the same prologue on a fresh profile in every Radeon package."""
+"""Replay the same prologue with isolated saves and shared graphics caches."""
 import argparse
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
@@ -10,20 +10,21 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import struct
 import subprocess
 import sys
 
-from bench_session import HANDOFF, execute
-from bench_report import measure, progression
+from bench_session import (AIM, AIM_RELEASE, BOAT, FIRST_MOVE, FIRST_RELEASE,
+                           LAST_RELEASE, MISSION_SAVE_US, TICKS, execute)
+from bench_report import cache_reuse, measure, progression
 
 TITLE = "7952987A"
 ROOT = Path(__file__).resolve().parents[1]
-TICKS = 36_842
-SCOPE = "prologue_before_boat"
-INPUTS_SHA256 = "989c69996b7ebdd6c759edab8dcb8e4f7f61e7739bc12d3881345100d8df846d"
-TIMING_SHA256 = "1c4dccf0dc173b026b4e90ceb8e8e1cd3eeddb873da9b6a78891dbc4f9c9a061"
+SCOPE = "prologue_with_boat"
+INPUTS_SHA256 = "c5cfa20a94f39da73e83cc025754a1a07fa993265a9124dc57b7aa4a64530d23"
+TIMING_SHA256 = "5ee8356d7a0067239d61b95bd6dc6ab79791371d0d2635b9773e3add79d00077"
 TITLE_SHA256 = "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993"
 SETTINGS_SHA256 = "54b2a23d7b3a10363b7613672ea909a9feda9492a9dcc3abb34967c94745e198"
 
@@ -120,17 +121,19 @@ def replay_map(folder, reference_bytes, expected, times):
         if next(stream, "").strip() != "source_tick":
             raise ValueError("Missing tick mapping.")
         indices = [int(line) for line in stream]
-    if (len(indices) != len(times) or not indices or indices[0] != 0 or indices[-1] != HANDOFF - 1
+    if (len(indices) != len(times) or not indices or indices[0] != 0 or indices[-1] != TICKS - 1
+            or BOAT - 1 not in indices
             or any(b < a for a, b in zip(indices, indices[1:]))):
         raise ValueError("Incomplete tick mapping.")
     raw = (folder / "inputs.bin").read_bytes()
     seen = set(indices)
     previous = None
     for i, (buttons, lt, rt, lx, ly, rx, ry) in enumerate(
-            struct.iter_unpack("<I6f", memoryview(reference_bytes)[8:8 + 28 * HANDOFF])):
+            struct.iter_unpack("<I6f", memoryview(reference_bytes)[8:])):
         # A faster or slower renderer can repeat or omit analogue samples.
         # It must never lose a button edge, a trigger or a stick release.
-        edges = buttons, lt > 0, rt > 0, bool(lx or ly), bool(rx or ry)
+        # Match the native edge detector. Always verify the unmodified floats below.
+        edges = buttons, lt > 0, rt > 0, max(abs(lx), abs(ly)) > .03, max(abs(rx), abs(ry)) > .03
         if edges != previous and i not in seen:
             raise ValueError(f"Missing controller transition at source tick {i}.")
         previous = edges
@@ -139,13 +142,17 @@ def replay_map(folder, reference_bytes, expected, times):
             raise ValueError(f"Input mismatch at tick {i}. Invalid result.")
 
     def at(source):
+        # The last neutral tick can repeat while the engine waits for the
+        # mission checkpoint. Count the entire wait up to the final poll.
+        if source == BOAT - 1:
+            return times[bisect_right(indices, source) - 1]
         return times[bisect_left(indices, source)]
 
     # Compare elapsed time inside each active leg, not during loading or
     # while waiting for the game to reach the next checkpoint.
     phases = []
     failures = []
-    for start, end in [(12587, 17170), (20315, 22822)]:
+    for start, end in [(FIRST_MOVE, FIRST_RELEASE), (AIM, LAST_RELEASE), (BOAT, TICKS - 1)]:
         elapsed = at(end) - at(start)
         target = expected[end] - expected[start]
         errors = sorted(abs(at(i) - at(start) - (expected[i] - expected[start]))
@@ -155,23 +162,28 @@ def replay_map(folder, reference_bytes, expected, times):
             failures.append(f"timing drift starting at tick {start}")
         phases.append(dict(first=start, release=end, expected_us=target, actual_us=elapsed,
                            p99_error_us=p99, max_error_us=errors[-1]))
-    lt = at(20589) - at(20315)
-    lt_target = expected[20589] - expected[20315]
+    lt = at(AIM_RELEASE) - at(AIM)
+    lt_target = expected[AIM_RELEASE] - expected[AIM]
     if abs(lt - lt_target) > 150_000:
         failures.append("LT aim duration outside tolerance")
+    # The boat clock resets on acceleration. Audit the interval across that
+    # reset too, after any legitimate repeats of the last neutral sample.
+    boat_gap = at(BOAT) - at(BOAT - 1)
+    if abs(boat_gap - (expected[BOAT] - expected[BOAT - 1])) > 500_000:
+        failures.append("timing drift at first boat acceleration")
     # A late checkpoint can rescue the following inputs but cannot turn
     # minutes spent stuck in a room into a comparable performance sample.
     neutral = []
-    for start, end in [(17170, 20315), (22822, HANDOFF - 1)]:
+    for start, end in [(FIRST_RELEASE, AIM), (LAST_RELEASE, BOAT - 1)]:
         target = expected[end] - expected[start]
         elapsed = at(end) - at(start)
         neutral.append(dict(first=start, expected_us=target, actual_us=elapsed))
         if abs(elapsed - target) > target // 10:
             failures.append(f"progression drift before tick {end}")
     timing = dict(mode="recorded_time", phases=phases, lt_us=lt, lt_expected_us=lt_target,
-                  neutral=neutral, repeated=len(indices) - len(seen),
-                  omitted=HANDOFF - len(seen), failures=failures)
-    return timing, {i: at(i) for i in (1, 12587, 22822, HANDOFF - 1)}
+                  boat_gap_us=boat_gap, neutral=neutral, repeated=len(indices) - len(seen),
+                  omitted=TICKS - len(seen), failures=failures)
+    return timing, {i: at(i) for i in (1, FIRST_MOVE, LAST_RELEASE, BOAT - 1)}
 
 
 def environment(build, cache, work):
@@ -179,7 +191,9 @@ def environment(build, cache, work):
     for key in ("FRAME_RATE", "DISPLAY_MONITOR", "MIPS_PRECREATE", "FSR_FG_VERSION", "LOG_PSO"):
         if "LARP_" + key in os.environ:
             env["LARP_" + key] = os.environ["LARP_" + key]
-    env.update(LARP_CACHE_DIR=str(cache), LARP_PIPELINE_CACHE_DIR=str(cache / "pipelines"),
+    # Keep images and DirectStorage local to the benchmark. The engine resolves
+    # both graphics caches from the installation, including its layer override.
+    env.update(LARP_CACHE_DIR=str(cache),
                LARP_DATA_DIR=str(work / "data"), LARP_GPU_REPORT_PATH=str(work / "gpu-timings.log"),
                LARP_FSR_PATH=str(build / "bin/fsr"), LARP_DLSS_PATH=str(build / "bin/dlss"),
                LARP_GPU_STAGE_TIMES="1", LARP_GPU_PASS_TIMES="1", LARP_GPU_LIGHTING_TIMES="1",
@@ -229,8 +243,8 @@ def replay(args, root, base):
     exe = root / "bin/larp.exe"
     binary = exe.read_bytes()
     if any(marker not in binary for marker in (b"benchmark: replay loaded ticks=",
-            b"benchmark: timing loaded", b"benchmark: handoff", b"benchmark: manual finished")):
-        raise ValueError("This build cannot return control to the player at the boat.")
+            b"benchmark: timing loaded", b"benchmark: end of inputs", b"benchmark: replay finished")):
+        raise ValueError("This build cannot replay the full prologue including the boat.")
     fingerprint = hashlib.sha256(binary).hexdigest()
     del binary
     title = Path((root / "game-dir.txt").read_text(encoding="utf-8-sig").splitlines()[0].strip())
@@ -241,8 +255,7 @@ def replay(args, root, base):
     settings = (root / "bin/benchmark.ini").read_bytes().replace(b"\r\n", b"\n")
     if hashlib.sha256(settings).hexdigest() != SETTINGS_SHA256:
         raise ValueError("The benchmark profile has been modified.")
-    # These paths are part of the warm pipeline manifest identity. Keep the
-    # names stable, but archive the entire contents before any subsequent run.
+    # The disposable player profile and logs are archived after each run.
     work = base / "active"
     archive = base / "runs" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S-%fZ")
     archive.parent.mkdir(parents=True, exist_ok=True)
@@ -260,7 +273,7 @@ def replay(args, root, base):
             benchmark(args, root, base, work, exe, title, fingerprint, inputs, settings)
         except (OSError, ValueError, csv.Error, struct.error, subprocess.SubprocessError) as error:
             if not args.check and not (work / "result.json").exists():
-                save(work / "rejected.json", dict(version=3, scope=SCOPE, build_sha256=fingerprint,
+                save(work / "rejected.json", dict(version=4, scope=SCOPE, build_sha256=fingerprint,
                      comparable=False, rendered_fps=None, reason=str(error)))
             raise
     finally:
@@ -270,69 +283,188 @@ def replay(args, root, base):
         print(f"LARP_BENCH_ARCHIVE={archive.name}", flush=True)
 
 
-def benchmark(args, root, base, work, exe, title, fingerprint, inputs, settings):
-    packed, expected = timeline(root / "bin/prologue-us.csv")
+class NonComparable(ValueError):
+    """A complete report with no comparable score. The archive is still required."""
+
+
+def profile_files(source):
+    """Only the two previously configured containers, never a mission save."""
+    files = {}
+    owner = None
+    for kind, version in (("Player", 4), ("SettingsProfileSettings", 1)):
+        folders = list((source / "saves").glob(f"*/*/{kind}~*"))
+        if len(folders) != 1 or not re.fullmatch(kind + r"~[0-9a-f]{16}", folders[0].name):
+            raise ValueError(f"Expected exactly one {kind} container.")
+        folder = folders[0]
+        if owner is not None and owner != folder.parent:
+            raise ValueError("The two containers must belong to the same player.")
+        owner = folder.parent
+        generation = folder / f"v{version}"
+        if (folder.resolve() != folder or list(folder.iterdir()) != [generation]
+                or generation.resolve() != generation
+                or {p.name for p in generation.iterdir()} != {"0", "1", "manifest"}):
+            raise ValueError(f"Unexpected {kind} data. Use the original local session.")
+        for name in ("0", "1", "manifest"):
+            path = generation / name
+            if path.resolve() != path or not path.is_file() or not path.stat().st_size:
+                raise ValueError(f"Invalid {kind} file.")
+            files[path.relative_to(source).as_posix()] = sha(path)
+    return files
+
+
+def prepare_profile(source, work, settings, expected):
+    files = profile_files(source)
+    if files != expected:
+        raise ValueError("The selected starting profile has changed.")
+    if hashlib.sha256(settings).hexdigest() != SETTINGS_SHA256:
+        raise ValueError("The benchmark preset has been modified.")
+    dest = work / "data" / TITLE
+    dest.mkdir(parents=True)
+    for name in files:
+        target = dest / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / name, target)
+    (dest / "settings.ini").write_bytes(settings)
+    if snapshot(dest) != {**files, "settings.ini": SETTINGS_SHA256}:
+        raise ValueError("Starting profile verification failed.")
+
+
+def prepare_start(work, base, settings):
+    """Use a private, preconfigured profile only when explicitly installed."""
+    startup = base / "startup-profile"
+    if startup.exists() or startup.is_symlink():
+        seal = startup / "profile.sha256.json"
+        if seal.resolve() != seal or not seal.is_file():
+            raise ValueError("Missing or invalid local starting profile.")
+        expected = json.loads(seal.read_text(encoding="utf-8"))
+        prepare_profile(startup / "data" / TITLE, work, settings, expected)
+        (work / "configured").touch(exist_ok=False)
+        return True
     fresh = work / "data" / TITLE
     fresh.mkdir(parents=True)
     (fresh / "settings.ini").write_bytes(settings)
     if snapshot(fresh) != {"settings.ini": SETTINGS_SHA256}:
         raise ValueError("The benchmark requires a fresh player profile.")
+    return False
+
+
+def benchmark(args, root, base, work, exe, title, fingerprint, inputs, settings):
+    packed, expected = timeline(root / "bin/prologue-us.csv")
+    configured = prepare_start(work, base, settings)
     (work / "replay.bin").write_bytes(inputs)
     (work / "timeline.bin").write_bytes(packed)
     if sha(work / "replay.bin") != INPUTS_SHA256 or sha(work / "timeline.bin") != TIMING_SHA256:
         raise ValueError("Incomplete copy of the replay data.")
     env = environment(root, base / "cache", work)
-    env["LARP_FRAME_RATE"] = "60"
+    env.update(LARP_FRAME_RATE="60", LARP_DISPLAY_MODE="borderless", LARP_BORDERLESS_EXACT="1")
     profile = "series-s" if args.series_s else "series-x"
-    command = [str(exe), "run", str(title), "--console", profile]
+    command = [str(exe), "run", str(title), "--console", profile,
+               "--graphics-cache-from", str(root)]
     if args.stream_budget != "default":
         command.extend(["--stream-budget", args.stream_budget])
-    print(f"{profile} - Fresh profile, timeline verified ({TICKS} source ticks).")
+    startup = "Local profile without mission saves" if configured else "Fresh profile"
+    print(f"{profile} - {startup}, timeline verified ({TICKS} source ticks).")
+    print("Using the installation's shader and pipeline caches.")
     if args.check:
         with (work / "check.log").open("xb") as out:
             subprocess.run(command, cwd=root, env=env, stdout=out, stderr=out, check=True)
         print("Setup verified without starting the game.")
         return
-    print("Automated prologue. Take control at the boat and collect three packages (3 min 05 s).")
+    print("Fullscreen replay. Leave the controls untouched through the boat section.")
     with execute(command + ["--execute", "--", "-skipToIIS"], root, work, env, TICKS):
         result = report(work, args, profile, fingerprint, inputs, expected, env)
-    # The controller is manual after handoff. Print only once the game has exited.
-    log = (work / "play.log.err").read_text(encoding="utf-8", errors="replace")
-    result["automatic_shutdown"] = ("benchmark: manual finished" in log
-                                    and "title: ending (suspended)" in log)
     save(work / "result.json", result)
-    if not result["automatic_shutdown"]:
-        print("Automatic shutdown not confirmed. Only the prologue was measured.")
-    if not result["comparable"]:
-        raise ValueError(f"FPS unavailable - {result['performance']['reason']}")
     print(summary(result))
+    if not result["comparable"]:
+        raise NonComparable(result["performance"]["reason"])
+
+
+def timing_reason(timing):
+    if f"progression drift before tick {AIM}" in timing["failures"]:
+        gap = timing["neutral"][0]
+        delta = (gap["actual_us"] - gap["expected_us"]) / 1e6
+        return f"After the prison section, aiming began {abs(delta):.2f} s {'late' if delta > 0 else 'early'}."
+    if f"progression drift before tick {BOAT - 1}" in timing["failures"]:
+        gap = timing["neutral"][1]
+        delta = (gap["actual_us"] - gap["expected_us"]) / 1e6
+        reason = f"The final stretch before the boat took {abs(delta):.2f} s {'longer' if delta > 0 else 'less'} than expected."
+        if "mission" in gap:
+            mission = gap["mission"]
+            reason += (f" Mission save after {mission['actual_us'] / 1e6:.2f} s"
+                       f" (expected {mission['expected_us'] / 1e6:.2f} s).")
+        return reason
+    return "; ".join(timing["failures"])
 
 
 def report(work, args, profile, fingerprint, inputs, expected, env):
     times = []
     trace = validate_inputs(work, times)
     timing, markers = replay_map(work, inputs, expected, times)
-    checks = progression(work, TITLE, markers)
-    failures = checks["failures"] + timing["failures"]
-    performance = (dict(rendered_fps=None, reason="; ".join(failures)) if failures else measure(work))
-    return dict(version=3, scope=SCOPE, automated_source_ticks=HANDOFF,
-                  manual_duration_us=expected[-1] - expected[HANDOFF],
+    configured = (work / "configured").is_file()
+    checks = progression(work, TITLE, markers, configured=configured)
+    mission = checks.get("mission")
+    if mission and mission["version"] == 2:
+        # Only the original save version dates the same event. Keep this
+        # split diagnostic: scoring still checks the entire neutral span.
+        gap = timing["neutral"][1]
+        gap["mission"] = dict(actual_us=mission["elapsed_us"] - markers[gap["first"]],
+                              expected_us=MISSION_SAVE_US - expected[gap["first"]])
+        gap["after_mission"] = dict(actual_us=markers[BOAT - 1] - mission["elapsed_us"],
+                                    expected_us=expected[BOAT - 1] - MISSION_SAVE_US)
+    if checks["failures"]:
+        performance = dict(rendered_fps=None, reason="; ".join(checks["failures"]))
+    else:
+        performance = measure(work)
+        if timing["failures"]:
+            reason = timing_reason(timing)
+            if performance["rendered_fps"] is not None:
+                # Preserve raw telemetry separately. A slow or stuck route must
+                # never be mistaken for a score, even by older report readers.
+                trace["diagnostic_metrics"] = performance
+            else:
+                reason += " " + performance["reason"]
+            performance = dict(rendered_fps=None, reason=reason)
+    return dict(version=4, scope=SCOPE, automated_source_ticks=TICKS,
+                  automatic_shutdown=True, display_mode="borderless_fullscreen",
                   build_sha256=fingerprint, title_sha256=TITLE_SHA256,
                   console=profile, cap=60, stream_budget=args.stream_budget,
+                  graphics_cache="installation", cache_reuse=cache_reuse(work),
                   mip_precreate=env.get("LARP_MIPS_PRECREATE", "default"),
-                  settings_sha256=SETTINGS_SHA256, fresh=True, inputs_verified=True,
+                  settings_sha256=SETTINGS_SHA256, fresh=not configured, inputs_verified=True,
                   source_sha256=INPUTS_SHA256, source_ticks=TICKS, mapping_sha256=sha(work / "source.csv"),
                   timing_sha256=TIMING_SHA256, progression=checks, timing=timing,
                   comparable=performance["rendered_fps"] is not None,
                   performance=performance, **trace)
 
 
+def cache_summary(result):
+    cache = result.get("cache_reuse")
+    if not cache:
+        return []
+    lines = ["-" * 65, "  Cache reuse                  Startup                 Replay"]
+    for key, label in (("shaders", "Shader translations"), ("pipelines", "Pipeline creations")):
+        values = []
+        for stage in ("startup", "replay"):
+            item = cache[stage][key]
+            values.append(f"{item['percent']:.2f}% ({item['reused']}/{item['total']})"
+                          if item["total"] else "No requests")
+        lines.append(f"  {label:<22}{values[0]:<24}{values[1]}")
+    return lines
+
+
 def summary(result):
+    lines = ["", "=" * 65, f"  PROLOGUE RESULTS  |  {result['console'].upper()}  |  Boat included",
+             "=" * 65]
     p = result["performance"]
-    lines = ["", "=" * 65, f"  PROLOGUE RESULTS  |  {result['console'].upper()}  |  Boat excluded",
-             "=" * 65,
-             f"  {p['frames']} frames in {p['seconds']:.2f} s  |  Coverage {p['coverage_pct']:.2f}%",
-             f"  Average rendered FPS  {p['rendered_fps']:.2f}"]
+    if not result["comparable"]:
+        lines.extend(["  NOT COMPARABLE - No score", f"  {p['reason']}"])
+        if "diagnostic_metrics" not in result:
+            lines.append("  No reliable frame measurements available. See result.json.")
+            return "\n".join(lines + cache_summary(result))
+        lines.append("  Diagnostic measurements only. Do not compare with other runs.")
+        p = result["diagnostic_metrics"]
+    lines.extend([f"  {p['frames']} frames in {p['seconds']:.2f} s  |  Coverage {p['coverage_pct']:.2f}%",
+                  f"  Average rendered FPS  {p['rendered_fps']:.2f}"])
     for label in ("1%", "0.1%", "0.01%"):
         low = p["lows"].get(label)
         unit = "frame" if low and low["frames"] == 1 else "frames"
@@ -348,6 +480,7 @@ def summary(result):
         value = (f"{sample['mean']:>11.1f} {unit:<4}  {sample['peak']:>10.1f} {unit}"
                  if sample else "   unavailable")
         lines.append(f"  {name:<22}{value}")
+    lines.extend(cache_summary(result))
     lines.extend(["=" * 65, f"  {result['ticks']} controller readings verified. See result.json."])
     return "\n".join(lines)
 
@@ -360,10 +493,19 @@ def arguments():
     return parser.parse_args()
 
 
-if __name__ == "__main__":
+def main():
     try:
         run(arguments())
+    except NonComparable:
+        # replay() has already archived the report and printed its marker.
+        # An archive failure supersedes this exception and exits with 1.
+        return 3
     except (OSError, ValueError, KeyError, IndexError, OverflowError, csv.Error,
             struct.error, subprocess.SubprocessError) as error:
         print(f"Benchmark stopped - {error}", file=sys.stderr)
-        sys.exit(1)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

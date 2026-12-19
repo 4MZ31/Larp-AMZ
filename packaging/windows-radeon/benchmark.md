@@ -2,24 +2,29 @@
 
 Select **Series X** or **Series S** in the launcher. Open **Benchmark**,
 choose **Check setup** to verify the installation without starting the game,
-then choose **Run benchmark**. The game starts with a fresh profile,
-navigates the opening menus and replays the prologue automatically.
+then choose **Run benchmark**. Each run starts without mission saves.
+The benchmark replays the prologue automatically.
 
-**Take the controller at the boat and collect the three packages dropped by
-the plane.** There is no confirmation button. The game closes automatically
-after 3 minutes and 5 seconds (184.880 seconds), even if paused. Scoring stops
-before the first acceleration. The benchmark neither records your manual inputs
-nor includes this section in the score.
+**Leave the controls untouched, including at the boat.** The game runs in
+borderless fullscreen on the selected monitor. It replays and scores the
+entire recording, including the final 56.681 seconds on the boat. The game
+closes automatically where the recording ended. You do not need to press F8.
+
+> **If the character gets stuck in prison**, close the game, wait for the
+> launcher to report that the run stopped, then select **Run benchmark** again.
+> Your PC hardware and actual frame rate (FPS) can affect the timing of recorded
+> inputs. Discard the run if the character keeps walking into a wall or cannot
+> get past an obstacle.
 
 Results appear in the launcher once the game closes. Choose **Open report folder**
-to inspect the files for this run. Compare only version 3 reports with
-`scope = prologue_before_boat`, `comparable = true`, matching settings and
-similar cache conditions. Older scores that include the boat cover a different
-part of the route.
+to inspect the files for this run. Compare only version 4 reports with
+`scope = prologue_with_boat`, `comparable = true`, matching `source_sha256`,
+`timing_sha256`, `fresh`, settings and similar cache conditions. Version 3
+stopped scoring before the boat, even when it used the same recording.
 
 ## Before you start
 
-- Connect a controller, select the game folder and close any other game sessions.
+- Select the game folder and close any other game sessions.
   Install Python 3.9 or later and make sure the `python` command works.
   The benchmark reads the game location from `game-dir.txt`.
 - Check setup verifies the files and loads the profile. A different game build,
@@ -50,21 +55,35 @@ uses the same recording.
 
 ## Where the results go
 
-The benchmark freezes measurements when you take control and waits for the game
-to close before writing the report. Each run has its own folder under
+The benchmark stops measuring at the end of the last recorded input and waits
+for a clean shutdown before writing the report. Each run has its own folder under
 `benchmarks/runs/<UTC timestamp>/`. Even if a run was interrupted, the next one
-starts fresh with only the supplied settings file. Manual saves stay in that
+starts with a separate copy of the benchmark preset. Manual saves stay in that
 run's folder. The benchmark never imports your regular saves or storage.
-The separate `benchmarks/cache/` directory persists across runs on the same
-installation. Distinguish cold and warm runs in comparisons.
+The benchmark reuses the installation's shader and pipeline caches automatically.
+To prepare known entries first, open **Shaders and pipelines** and select
+**Precompile**. Both the launcher and `benchmark.cmd` use `cache/shaders` and
+`cache/pipelines`, including a custom `pipeline_cache_dir` in the installation's
+`settings.ini`. **Check setup** logs both resolved paths in `check.log`.
+
+The benchmark may add missing entries to the shared caches. Old benchmark-only
+pipeline folders are left untouched. Prepared images and DirectStorage still use
+`benchmarks/cache/`. A new executable may need one pass to rebuild its fast
+lookup table. A different GPU, driver or shader configuration may require more
+work. The game still creates live graphics objects on startup.
+
+The `graphics_cache` field in new reports is `installation`. Older reports without
+that field used a separate cache. Compare runs with matching cache conditions.
+The field identifies the cache source, not the number of hits.
 
 | File | Contents |
 |---|---|
 | `result.json` | Build identity, settings, input verification and measurements. Check `comparable` before using a score. |
-| `replay.bin` and `inputs.bin` | Full reference and controller states delivered during the automated prologue. |
+| `replay.bin` and `inputs.bin` | Full reference and controller states delivered through the final boat input. |
 | `timeline.bin` | Recorded intervals in microseconds. |
 | `source.csv` | Source index for each actual tick in the order of `frames.csv`. |
 | `frames.csv` | Zero-based tick, monotonic time in microseconds and observed render frame number. |
+| `views.csv` | Optional camera diagnostics during the three active sections. Each row gives the real tick, sample age in microseconds, camera position and viewing direction. |
 | `play.log.err`, `gpu-timings.log` | Engine log and presentation windows. |
 | `check.log` | Setup check only. No score. |
 | `rejected.json` | Reason a run stopped before producing a report. |
@@ -73,16 +92,28 @@ After archiving a session, Python writes `LARP_BENCH_ARCHIVE=<UTC timestamp>`
 on its own line. This identifies the folder for that specific run, including
 setup checks and failed runs. The marker alone does not establish a valid score.
 
+The runner exits with code 0 for a successful check or a comparable result.
+Code 3 identifies an archived, completed run without a score. The launcher
+opens its report and explains the failed check. An execution or archive error
+returns code 1. The launcher never substitutes an older report.
+
 ## Reading the numbers
 
 The benchmark compares each controller state with the 28 bytes at its source
 index. An incomplete replay, a lost transition, a missed checkpoint or excessive
 timing drift invalidates the run.
 
+A completed run can show **Not comparable · No score**. If the route timing
+drifts but the inputs, progression and measurement coverage pass their checks,
+`diagnostic_metrics` contains the observed frame and resource data, including
+any delay. The score stays unset (`performance.rendered_fps = null` and
+`comparable = false`). Never compare these measurements to a completed route.
+If reliable measurements are unavailable, the report shows only the reason.
+
 - **Average rendered FPS** divides the number of presentation intervals by
   their combined duration. Only complete, valid windows between
-  `benchmark: started` and `benchmark: handoff` count. Windows crossing into
-  manual play are excluded. Below 90% coverage, `rendered_fps` is `null`
+  `benchmark: started` and `benchmark: end of inputs` count. Windows crossing into
+  shutdown are excluded. Below 90% coverage, `rendered_fps` is `null`
   and the benchmark reports that FPS is unavailable.
 - **Frame times** include mean and peak intervals in milliseconds. Counts of
   intervals at least 50, 100 and 500 ms use inclusive thresholds. An interval
@@ -95,13 +126,26 @@ timing drift invalidates the run.
   time relative to the available logical processors. Game RAM is the resident
   working set. The engine samples GPU activity and local VRAM use. Periodic
   samples can miss brief peaks. Missing counters appear as unavailable.
-  The engine keeps logging during manual play, which is excluded from all metrics.
+- **Cache reuse** separates startup from the replay. The first column covers
+  process startup through tick zero. The second covers the recorded route.
+  Shader reuse divides translation cache hits by hits plus misses. Pipeline
+  reuse divides creations from accepted cached blobs by all counted pipeline
+  creations. Entries skipped during preparation do not count as creations.
+  Each percentage includes the reused and total counts. A zero denominator
+  shows **No requests**. These counters measure work reused on this machine.
+  They cannot establish texture quality or shader coverage across the game.
 
 ## How the replay stays synchronized
 
 ### Opening menus
 
-The original recording begins at tick zero, after menu navigation. Three seconds
+The recording begins at tick zero, after menu navigation. If a local
+`benchmarks/startup-profile` is installed, the runner verifies its six files
+against the local manifest and copies only the player and settings containers.
+The engine sends one start press after preload and skips menu navigation.
+The report records `fresh = false`. Never distribute this private profile.
+
+Other installations start with a fresh profile (`fresh = true`). Three seconds
 after preload the benchmark starts confirming menus. Two successive stable
 rendering reports suggest a menu is waiting for input. On the first screen,
 both reports must show 37 to 39 draw calls per frame (38 observed on the legal
@@ -114,9 +158,9 @@ menu navigation. If the menus never advance, the run stops without a score.
 ### Inputs and checkpoints
 
 `bin/prologue.csv` stores changes to buttons, triggers and axes. The benchmark
-restores each held state and neutral span through tick 36,841. The SHA-256
+restores each held state and neutral span through tick 32,965. The SHA-256
 of the LARPPAD1 stream is
-`989c69996b7ebdd6c759edab8dcb8e4f7f61e7739bc12d3881345100d8df846d`.
+`c5cfa20a94f39da73e83cc025754a1a07fa993265a9124dc57b7aa4a64530d23`.
 The engine also checks its BLAKE3 digest before starting.
 
 `bin/prologue-us.csv` holds the original intervals, read left to right and
@@ -124,7 +168,31 @@ top to bottom. Both the script and the engine check the timing data. After
 loading, the engine selects the original input corresponding to elapsed
 monotonic time on each tick. It can repeat values or skip intermediate analog
 samples while preserving button transitions and trigger and stick engagement
-and release. Rendering proceeds independently.
+and release. The recorded sticks have small offsets at rest. For transition
+detection, a stick engages when either axis exceeds 0.03 in absolute value.
+The original values are preserved. Even the smallest trigger press counts.
+
+The prison walk starts its clock on the first delivered movement at source
+tick 12,538. Until the release at 17,119 the replay first selects the closest
+sample in time, looking ahead by at most 25 ms. During camera-only turns
+it tracks how far the stick was held over time. To limit accumulated turning
+error, it can select an adjacent recorded sample within 50 ms of the target.
+This adjustment cannot skip a button, trigger or stick transition, move
+backwards or change a movement input. A stall over 100 ms clears the error.
+
+On supported builds the benchmark can also record the view reported by
+the upscaler, without saving images. The view log omits stale samples and
+stops with the last input. Camera position can differ from character position.
+The benchmark does not use this log to award or restore a score.
+
+The second section starts when the game receives the aim input at
+20,343. Through the release at 22,708 the replay also limits the lookahead
+to half the last simulation interval. This keeps camera turns close to their
+recorded timing even when the game polls the controller more often. When the
+pre-aim scene first matches at the edge of a reporting window, the runner
+refines the time estimate using the preceding part of that window. The same
+scene checks still apply. The recording has no world positions, so collisions
+can still change the route.
 
 Inputs stay neutral until the expected checkpoint before each active section.
 The benchmark watches only the current session. Check `benchmark: anchor` lines
@@ -133,23 +201,31 @@ without a score.
 
 | Source tick | Checkpoint in the preceding neutral span |
 |---|---|
-| 12,587 | Fourth player profile write. |
-| 20,315 | Transition before aiming, estimated from 12 consecutive rendering reports. |
-| 31,305, manual control | Second mission save write. |
+| 12,538 | First mission save, measured at 325.476 s in the recording. A fresh profile also needs a fourth player profile write for validation. |
+| 20,343 | Transition before aiming, estimated from 12 consecutive rendering reports. |
+| 31,299, first boat acceleration | Second mission save write. |
 
-The engine checks all 36,842 states but replays only indices 0 through 31,304.
-The final automatic input is neutral. At tick 31,305, about 17 minutes and
-37 seconds into the recording excluding menus, the engine hands over control
-without sending the first boat acceleration. The third checkpoint adjusts the
-actual handoff time. The number of real ticks varies with FPS. The engine
-schedules shutdown from the handoff even if scoring fails. The report's
-`automatic_shutdown` field indicates whether the expected shutdown was confirmed.
+The source contains 32,966 states. Tick 31,298 is the last neutral sample
+before the boat. The first acceleration starts the final leg at 1,059.441711 s.
+The replay reaches tick 32,965 at 1,116.122331 s of source time and holds it
+for one simulation tick before shutdown. Loading and checkpoint waits can
+change the elapsed time. The number of real ticks varies with FPS.
+The runner requires a complete trace, normal suspension and a clean exit.
 
-The report checks both active spans and the final left trigger hold (10.516 s).
+The report checks all three active spans and the aiming hold (13.641 s).
 The tolerance is 150 ms for durations and the 99th percentile of timing errors,
-and 500 ms for the worst error in each span. More than 10% drift in the neutral
-span before aiming or before the boat invalidates the score, even if the replay
-resynchronizes. These thresholds are empirical. Visual cues can vary with
+and 500 ms for the worst error in each span. The interval between the last
+neutral poll and the first boat acceleration also has a 500 ms tolerance.
+More than 10% drift in the neutral span before aiming or before the boat
+invalidates the score, even if the replay resynchronizes. The second neutral
+span includes any wait on the last neutral tick.
+When the original mission checkpoint is available, `timing.neutral[1]`
+splits the interval into `mission` (last input release to save) and
+`after_mission` (save to the last neutral tick before the boat). The reference
+durations are 69.70 and 212.72 seconds. A delay reported at tick 31,298 can
+therefore originate earlier in the route.
+
+These thresholds are empirical. Visual cues can vary with
 settings. Position, physics and traffic may still vary between accepted runs.
 
 ## Windows packaging

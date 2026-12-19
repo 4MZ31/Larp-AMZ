@@ -1,45 +1,41 @@
-# Larp-AMZ 0.1.2
+# Larp-AMZ 0.1.3
 
-**[Download Larp-AMZ 0.1.2 for Windows x64](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.1.2/Larp-AMZ-v0.1.2-Windows-x64.zip)** · [Source code](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.1.2/Larp-AMZ-v0.1.2-source.zip) · [SHA-256 checksums](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.1.2/SHA256SUMS.txt)
+**[Download Larp-AMZ 0.1.3 for Windows x64](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.1.3/Larp-AMZ-v0.1.3-Windows-x64.zip)** · [Source code](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.1.3/Larp-AMZ-v0.1.3-source.zip) · [SHA-256 checksums](https://github.com/4MZ31/Larp-AMZ/releases/download/v0.1.3/SHA256SUMS.txt)
 
-**Run the prologue benchmark from the launcher and review the results when the game closes.** Version 0.1.2 also switches the launcher, setup instructions, guides, benchmark messages and console summary to English.
+**The benchmark now plays and scores the full recorded prologue, including the boat.** Leave the controls untouched until the game closes. The launcher shows the results automatically.
 
-## What changed since 0.1.1
+> **Stuck in prison?** If the character gets stuck against a wall or another obstacle, close the game. Wait for the launcher to report that the run stopped, then select **Run benchmark** again. Recorded inputs can fall out of sync depending on your PC hardware and actual frame rate (FPS). Discard the interrupted run.
 
-- **Benchmark** is available on Home and in the sidebar. Choose **Series X** or **Series S** on Home, then open **Benchmark**. **Check setup** verifies the installation and the recorded route without starting the game.
-- **Run benchmark** starts the same recorded prologue as `benchmark.cmd`. The launcher shows progress and waits for the game to close, even if you enabled automatic launcher closing for normal play.
-- The **Prologue results** screen shows the console statistics, including average rendered FPS, 1%, 0.1% and 0.01% lows with sample counts, mean and peak frame times, stalls at 50, 100 and 500 ms, measured frames, duration, coverage and verified controller inputs. It also shows average and peak game CPU, GPU activity, local game VRAM and game RAM when available.
-- **Open report folder** opens the exact run that produced the score. A rejected or incomplete run shows an error. Missing counters appear as unavailable. You can still browse older reports under **Previous runs**.
-- The launcher always uses English, including setting descriptions, presets, compatibility warnings, diagnostics and error messages. The in-game menu defaults to English on a fresh install and has its own language setting. Older profiles using the removed language option migrate to English. User-defined names are preserved, with a suffix if a name conflicts with a built-in preset.
-- The optional installer is now `prepare-d4r.cmd`, and its configuration is in `profiles/d4r.ini`. **Diagnostics → Prepare d4r** runs the same installer. Third-party license texts remain unchanged.
+## What changed since 0.1.2
+
+- **Full replay.** A new 32,966-sample recording includes the final 56.68 seconds on the boat. The game closes at the recorded endpoint. The old manual handoff and 3 min 05 s timer are gone.
+- **Prison and chase timing.** The replay follows three checkpoints, adjusts camera turns to the timing of controller polls and preserves button, trigger and stick transitions. A warning on the Benchmark page explains when to restart. Collisions and frame-time spikes can still change the route.
+- **Borderless fullscreen.** Both Series X and Series S benchmarks use the selected monitor and keep the display mode for normal play unchanged.
+- **Shared graphics caches.** The benchmark reuses the installation's compatible shaders and pipelines, including a custom pipeline directory. Saves, prepared images and DirectStorage data stay separate.
+- **More useful results.** The launcher and console show cache reuse during startup and replay, with counts for shader translations and pipeline creations. These figures measure cache activity. They do not measure visual quality. When timing drifts, the report can show diagnostic measurements without awarding a score.
+- **New comparison rules.** Only compare version 4 reports with `scope = prologue_with_boat`, `comparable = true`, matching recording hashes, console, profile type, settings and similar cache conditions. Older scores exclude the boat.
 
 ## Install or upgrade
 
-1. Back up your saves. Extract the complete Windows x64 ZIP into a new writable directory. Supply your own game files.
-2. With the game and launcher closed, copy `data`, `cache`, `game-dir.txt` and, if present, `launcher/profiles.ini` from your previous installation. Keep the new executables, scripts and configuration templates. Check your monitor and streaming budget after upgrading.
-3. Open **`LARP-AMZ.exe`**. If prompted, select the folder containing `game_scarlett_master.exe`. Select **Series X** or **Series S** and click **Play**. **F10** opens settings and **F9** shows performance information.
+1. Close the game and launcher. Back up your saves and extract the full Windows ZIP into a new writable directory. Supply your own game files.
+2. To upgrade, copy `data`, `cache`, `game-dir.txt` and, if present, `launcher/profiles.ini` from your previous installation. Keep the new executables, scripts and configuration templates. Check the monitor and streaming budget after upgrading.
+3. Open **LARP-AMZ.exe**. Select the game folder if prompted, choose **Series X** or **Series S** on **Home**, then select **Play** or **Benchmark**.
 
-**Shader and pipeline cache impact — NONE.** Keep your compatible cache. The first preparation pass rebuilds the executable-specific lookup table. A different GPU or driver can still require new pipelines.
+**Cache impact from 0.1.2 — NONE.** Keep compatible translations and pipeline blobs. If you have an existing catalog, select **Shaders and pipelines → Precompile** once to refresh the lookup table for the new executable. A different GPU, driver or new scene may require more work.
 
-> **First-run caution.** On an empty catalog, experimental discovery offers to run the game up to the menu. A test PC restarted unexpectedly during one such run and again during a separate build with the game closed. The cause is unknown. We recommend declining discovery and selecting **Play** on a fresh install. Normal play records new pipelines. **Verify** never starts the game.
+> **First-run caution.** On an empty catalog, experimental discovery offers to run the game up to the menu. A test PC restarted unexpectedly during discovery and separately during a build with the game closed. The cause remains unknown. We recommend declining discovery and selecting **Play** on a fresh install. Normal play records new pipelines.
 
-## Running the benchmark
+## Run the benchmark
 
-Install **Python 3.9 or later** and make sure `python.exe` is on PATH. The rest of the launcher does not need Python. Connect a controller, close other game sessions, open **Benchmark** and select **Run benchmark**.
+Install **Python 3.9 or later** and make sure `python.exe` is on PATH. Only the benchmark requires Python. Close other game sessions. On the **Benchmark** page, select **Check setup** to verify the installation without starting the game. Then select **Run benchmark**. Keep the launcher open.
 
-Leave the controls untouched through the automatic menus and replay. Scoring stops before the first boat acceleration. **Take control at the boat and collect the three packages.** The game closes after 3 minutes and 5 seconds of manual play. That section is excluded from the score. You can minimize the launcher while the benchmark runs.
+The benchmark starts without mission saves and handles the opening menus automatically. Its preset requests 2560 × 1440, FSR Native, a 60 FPS cap and frame generation off. The source recording lasts about 18 minutes and 36 seconds. Loading, menus and checkpoint waits can change the total time.
 
-The benchmark uses separate saves and a separate cache. Its preset requests 2560 × 1440, FSR Native, a 60 FPS cap and frame generation off. The launcher passes the selected console, streaming budget, monitor, FSR frame generation version preference and texture precreation setting. Compare only version 3 reports with matching settings, similar cache conditions, `scope = prologue_before_boat` and `comparable = true`.
+When the game closes, review rendered FPS, lows, frame times, stalls, hardware usage and cache reuse. Use **Open report folder** for this run or **Previous runs** to browse the archives. **Not comparable** means that the run did not earn a score.
 
 For the console workflow, use `benchmark.cmd -Check`, `benchmark.cmd` or `benchmark.cmd -SeriesS`. Reports are stored in `benchmarks/runs/<timestamp>/result.json`.
 
-## Features introduced since v0.0.8
-
-The native launcher provides separate console profiles, 176 settings, hardware checks, presets, profile import and export, in-game settings synchronization, diagnostic reports and optional d4r setup. Both console profiles use the same engine. The original `configure.cmd`, `series-x.cmd` and `series-s.cmd` scripts remain available.
-
-**Shaders and pipelines** lets you verify, precompile, resume or rebuild known pipelines without running the game. **Prepare and play** starts the game after successful preparation. The launcher distinguishes intentional Radeon exclusions from missing work. Scenes the catalog has never encountered can still need compilation during play.
-
-[Launcher guide](https://github.com/4MZ31/Larp-AMZ/blob/v0.1.2/docs/launcher.md) · [Benchmark guide](https://github.com/4MZ31/Larp-AMZ/blob/v0.1.2/packaging/windows-radeon/benchmark.md) · [Settings and compatibility](https://github.com/4MZ31/Larp-AMZ/blob/v0.1.2/docs/launcher-settings.md) · [Pipeline preparation](https://github.com/4MZ31/Larp-AMZ/blob/v0.1.2/docs/precompile.md) · [Changes since 0.1.1](https://github.com/4MZ31/Larp-AMZ/compare/v0.1.1...v0.1.2)
+[Launcher guide](https://github.com/4MZ31/Larp-AMZ/blob/v0.1.3/docs/launcher.md) · [Benchmark guide](https://github.com/4MZ31/Larp-AMZ/blob/v0.1.3/packaging/windows-radeon/benchmark.md) · [Settings and compatibility](https://github.com/4MZ31/Larp-AMZ/blob/v0.1.3/docs/launcher-settings.md) · [Pipeline preparation](https://github.com/4MZ31/Larp-AMZ/blob/v0.1.3/docs/precompile.md) · [Changes since 0.1.2](https://github.com/4MZ31/Larp-AMZ/compare/v0.1.2...v0.1.3)
 
 ## Building from the tagged source
 
@@ -47,11 +43,11 @@ Use the Windows x64 MSVC toolchain pinned in `rust-toolchain.toml`. From the rep
 
 ```powershell
 $env:CARGO_PROFILE_RELEASE_LTO = 'false'
-$env:LARP_BUILD = 'v0.1.2'
+$env:LARP_BUILD = 'v0.1.3'
 cargo build --locked --release -j 1 -p larp
 cargo build --locked --release -j 1 -p larp-launcher
 ```
 
 The source archive includes the benchmark scripts, controller reference and timing data. The Windows ZIP supplies the runtime libraries and replacement shaders. To try your own build, place `target/release/LARP-AMZ.exe` at the root of a separate copy of the Windows package and `target/release/larp.exe` in its `bin` folder. The packaging script in `packaging/windows-radeon` can assemble an update or use the verified v0.0.8 Windows runtime as a base for a full package.
 
-[Upstream LARP](https://github.com/larpcity/larp) · [Upstream documentation](https://github.com/4MZ31/Larp-AMZ/blob/v0.1.2/README-upstream.md) · [GPL license](https://github.com/4MZ31/Larp-AMZ/blob/v0.1.2/LICENSE)
+[Upstream LARP](https://github.com/larpcity/larp) · [Upstream documentation](https://github.com/4MZ31/Larp-AMZ/blob/v0.1.3/README-upstream.md) · [GPL license](https://github.com/4MZ31/Larp-AMZ/blob/v0.1.3/LICENSE)

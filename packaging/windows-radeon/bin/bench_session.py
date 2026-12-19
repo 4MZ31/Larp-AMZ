@@ -8,7 +8,26 @@ import re
 import subprocess
 import time
 
-HANDOFF = 31_305  # First boat input in the intact recording. Never sent to the game.
+FIRST_MOVE, FIRST_RELEASE = 12_538, 17_119
+AIM, AIM_RELEASE, LAST_RELEASE = 20_343, 20_718, 22_708
+BOAT = 31_299  # First recorded acceleration after the third checkpoint.
+TICKS = 32_966  # All recorded states through F8.
+FIRST_MISSION_US = 325_475_749  # SARC0015/v1, observed before v2 pruned the file.
+MISSION_SAVE_US = 846_690_928  # SARC0015/v2 at the end of the chase.
+
+
+def first_mission_commit(folder):
+    """A configured start contains no mission saves. Ignore staging directories."""
+    manifests = list((folder / "data").glob("*/saves/*/*/SARC0015~*/v1/manifest"))
+    if len(manifests) != 1:
+        return None
+    try:
+        manifest = manifests[0]
+        if manifest.is_file() and manifest.stat().st_size:
+            return manifest.stat().st_mtime_ns // 1000
+    except FileNotFoundError:
+        pass  # The next committed generation can prune v1.
+    return None
 
 
 def _pid(hwnd):
@@ -94,25 +113,37 @@ def scene_time(samples):
     values = [v for _, v in samples]
     if min(values) <= 0 or max(values[-2:]) < 2 * min(values[:5]):
         return None
-    best = None
-    for step in range(-12, 13):
+
+    def fit(step):
         shift = step / 20
         side = 1 if shift >= 0 else -1
         model = [curve[i] + abs(shift) * (curve[i + side] - curve[i]) for i in range(1, 13)]
         scale = sum(values) / sum(model)
         if not 0.6 <= scale <= 1.5:
-            continue
+            return float("inf"), shift
         error = sum(abs(v / (m * scale) - 1) for v, m in zip(values, model)) / len(model)
-        if best is None or error < best[0]:
-            best = error, shift
-    if best is None or best[0] > 0.16:
+        return error, shift
+
+    error, shift = min(map(fit, range(-12, 13)))
+    if error > 0.16:
         return None
-    return 676_114_755 + round(best[1] * 5_100_000)
+    if shift == -0.6:
+        # A first match can straddle two reports. Refine an already accepted
+        # match across the rest of the preceding window, without accepting
+        # new scenes or waiting for another (possibly missing) report.
+        earlier_error, earlier = min(map(fit, range(-20, -12)))
+        if earlier_error < error:
+            shift = earlier
+    # This take matches at shift -0.05, 680.111362 s after tick zero.
+    return 680_366_362 + round(shift * 5_100_000)
 
 
 class _Anchors:
-    def __init__(self, folder):
+    def __init__(self, folder, first_mission_us=FIRST_MISSION_US):
         self.folder = folder
+        self.first_mission_us = first_mission_us
+        self.first_commit = None
+        self.second_commit = None
         self.sent = self.accepted = 0
         self.samples = []
         self.next_scan = 0
@@ -130,6 +161,14 @@ class _Anchors:
             if int(ack[1]) != self.accepted + 1 or self.sent != int(ack[1]):
                 raise ValueError("Synchronization point out of sequence.")
             self.accepted = self.sent
+            if self.accepted == 1 and self.first_commit is not None:
+                # v2 replaces v1 before scoring. Keep the acknowledged timestamp only.
+                with (self.folder / "first-mission-us.txt").open("x", encoding="ascii") as out:
+                    out.write(str(self.first_commit))
+            if self.accepted == 3 and self.second_commit is not None:
+                # The boat can advance the save again before the final report.
+                with (self.folder / "second-mission-us.txt").open("x", encoding="ascii") as out:
+                    out.write(str(self.second_commit))
             print(f"Checkpoint {self.accepted}/3 confirmed.")
         if self.sent != 1 or self.accepted != 1 or self.progress < 16800:
             return
@@ -149,19 +188,26 @@ class _Anchors:
             return
         self.next_scan = now + 0.2
         if self.sent == 0:
-            pattern, source_us = "Player~*/v4", 324_229_536
-        else:
-            pattern, source_us = "SARC0015~*/v2", 846_222_692
+            # Use the same event as the recording on both profile types.
+            # Player/v4 is either pre-existing or written at a different time.
+            stamp = first_mission_commit(self.folder)
+            if stamp is not None:
+                age_us = time.time_ns() // 1000 - stamp
+                if 0 <= age_us < 5_000_000:
+                    self.first_commit = stamp
+                    self.send(self.first_mission_us + age_us)
+            return
         # A committed XGameSave version is atomically renamed from vN.new.
         # Only the manifest timestamp is needed. Ignore all other sessions.
-        for manifest in (self.folder / "data").glob(f"*/saves/*/*/{pattern}/manifest"):
+        for manifest in (self.folder / "data").glob("*/saves/*/*/SARC0015~*/v2/manifest"):
             try:
                 status = manifest.stat()
             except FileNotFoundError:
                 continue
             age = time.time_ns() - status.st_mtime_ns
             if status.st_size and 0 <= age < 5_000_000_000:
-                self.send(source_us + age // 1000)
+                self.second_commit = status.st_mtime_ns // 1000
+                self.send(MISSION_SAVE_US + age // 1000)
                 return
 
 
@@ -178,8 +224,6 @@ def _watch(proc, folder, ticks):
             *lines, pending = (pending + stream.read()).split(b"\n")
             for raw in lines:
                 line = re.sub(rb"\x1b\[[0-9;]*m", b"", raw).decode("utf-8", "replace")
-                if "benchmark: handoff" in line:
-                    return True
                 if "benchmark: failed" in line:
                     raise ValueError(line)
                 if "frame_game_state_ingame_tick_q" in line and (
@@ -197,15 +241,13 @@ def _watch(proc, folder, ticks):
                     anchors = _Anchors(folder)
                     # A cold cache can still require the second shader batch.
                     deadline = now + 900
-                    print("Prologue in progress. Scoring stops at the boat.")
+                    print("Replaying the full prologue, including the boat.")
                 progress = re.search(r"benchmark: progress ticks=(\d+)", line)
                 if progress:
                     deadline = now + 300
                     if anchors is not None:
                         anchors.progress = int(progress[1])
-                    print(f"Prologue {int(progress[1]) / HANDOFF:.0%}", end="\r", flush=True)
-                    if 30600 <= int(progress[1]) < 31200:
-                        print("Get your controller ready. You will take over in about 20 seconds.")
+                    print(f"Prologue {min(99, int(progress[1]) * 100 // ticks)}%", end="\r", flush=True)
                 if "title: constraining then suspending (benchmark)" in line:
                     deadline = now + 90
                 if navigation is not None:
@@ -219,8 +261,9 @@ def _watch(proc, folder, ticks):
                     raise ValueError("The engine did not confirm loading the route.")
                 (folder / "go").touch(exist_ok=False)
                 go = True
-                navigation = _Menu(folder)
-                print("Confirming the menu automatically.")
+                if not (folder / "configured").is_file():
+                    navigation = _Menu(folder)
+                    print("Confirming the menu automatically.")
             if now > deadline:
                 if navigation is not None:
                     raise ValueError(f"Stuck in the menu before tick zero ({navigation.sequence} attempts). "
@@ -232,21 +275,17 @@ def _watch(proc, folder, ticks):
 
 
 def _confirm_trace(proc, folder, ticks):
-    # The engine saves the frozen trace off the game thread after handoff.
-    deadline = time.monotonic() + 30
-    while True:
-        log = (folder / "play.log.err").read_text(encoding="utf-8", errors="replace")
-        if ("benchmark: complete ticks=" in log or "benchmark: failed" in log
-                or proc.poll() is not None or time.monotonic() >= deadline):
-            break
-        time.sleep(0.1)
-    if ("benchmark: failed" in log or log.count("benchmark: complete ticks=") != 1
+    # Read the complete log even when the child exited between two polls.
+    log = (folder / "play.log.err").read_text(encoding="utf-8", errors="replace")
+    sequence = ("benchmark: started", "benchmark: end of inputs",
+                "title: constraining then suspending (benchmark)", "title: ending (suspended)",
+                "benchmark: complete ticks=", "benchmark: replay finished")
+    if (proc.poll() != 0 or "benchmark: failed" in log or "benchmark: handoff" in log
+            or any(log.count(marker) != 1 for marker in sequence)
+            or any(log.index(a) >= log.index(b) for a, b in zip(sequence, sequence[1:]))
             or re.findall(r"benchmark: replay loaded ticks=(\d+)\b", log) != [str(ticks)]
-            or log.count("benchmark: started") != 1 or log.count("benchmark: handoff") != 1
             or log.count("benchmark: timing loaded") != 1
-            or re.findall(r"benchmark: anchor (\d+) source_us=", log) != ["1", "2", "3"]
-            or not log.index("benchmark: started") < log.index("benchmark: handoff")
-            < log.index("benchmark: complete ticks=")):
+            or re.findall(r"benchmark: anchor (\d+) source_us=", log) != ["1", "2", "3"]):
         raise ValueError("Incomplete replay. See play.log.err.")
 
 
@@ -254,24 +293,13 @@ def _confirm_trace(proc, folder, ticks):
 def execute(command, cwd: Path, folder: Path, env, ticks):
     with (folder / "play.log").open("xb") as out, (folder / "play.log.err").open("xb") as err:
         proc = subprocess.Popen(command, cwd=cwd, env=env, stdout=out, stderr=err)
-        manual = False
         try:
-            manual = _watch(proc, folder, ticks)
-            if not manual:
-                # The player may have closed the window before the next poll.
-                log = (folder / "play.log.err").read_text(encoding="utf-8", errors="replace")
-                manual = "benchmark: handoff" in log
-                if not manual:
-                    raise ValueError(f"Game closed before the boat (exit {proc.returncode}).")
-            print("Prologue 100% - Take control and collect three packages. Game closes in 3 min 05 s.",
-                  flush=True)
+            _watch(proc, folder, ticks)
             _confirm_trace(proc, folder, ticks)
-            yield  # Freeze the prologue before the player can overwrite the saves.
+            print("Prologue 100% - Full replay complete.", flush=True)
+            yield
         finally:
-            if manual:
-                # Keep the profile and lock alive, even if scoring fails.
-                proc.wait()
-            elif proc.poll() is None:
+            if proc.poll() is None:
                 close_game(proc.pid)
                 try:
                     proc.wait(timeout=45)

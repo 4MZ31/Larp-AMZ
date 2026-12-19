@@ -1,4 +1,4 @@
-Larp-AMZ 0.1.2 for Windows x64
+Larp-AMZ 0.1.3 for Windows x64
 
 Extract the complete archive to a writable folder and open LARP-AMZ.exe.
 Choose the folder containing your game_scarlett_master.exe, select Series X
@@ -13,9 +13,14 @@ restarted unexpectedly during discovery and separately during compilation.
 The cause is unknown. Use Prepare and play once you have a pipeline catalog.
 
 Open Benchmark and select Check setup to verify the installation without
-starting the game. Run benchmark uses separate saves and a separate cache.
-Take over at the boat for 3 minutes and 5 seconds. Results appear in the
-launcher when the game closes. This feature requires Python 3.9 or later.
+starting the game. Run benchmark reuses prepared shaders and pipelines.
+Benchmark saves remain separate. Use Precompile before a run if needed.
+Leave the controls untouched. The fullscreen replay includes the boat.
+The game closes at the end of the recording and results appear in the
+launcher. This feature requires Python 3.9 or later.
+
+If the character gets stuck in prison, close the game and restart the
+benchmark. PC hardware and actual frame rate can affect input timing.
 
 See docs/launcher.md and benchmark.md for details.
-https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.1.2
+https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.1.3

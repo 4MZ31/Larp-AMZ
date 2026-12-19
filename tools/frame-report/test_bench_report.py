@@ -6,13 +6,17 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packaging/windows-radeon/bin"))
-from bench_report import _lows, measure, progression
+from bench_report import _lows, cache_reuse, measure, progression
+from benchmark import summary
 sys.path.pop(0)
 
 
 LOG = """\x1b[2m1970-01-01T00:00:10.000000Z\x1b[0m INFO benchmark: started
-1970-01-01T00:00:20.000000Z INFO benchmark: handoff
+1970-01-01T00:00:20.000000Z INFO benchmark: end of inputs
+1970-01-01T00:00:20.100000Z INFO title: constraining then suspending (benchmark)
+1970-01-01T00:00:21.000000Z INFO title: ending (suspended)
 1970-01-01T00:00:22.000000Z INFO benchmark: complete ticks=998
+1970-01-01T00:00:22.100000Z INFO benchmark: replay finished
 """
 
 
@@ -35,8 +39,25 @@ class BenchReportTest(unittest.TestCase):
         self.log.write_text(LOG)
         self.gpu = self.root / "gpu-timings.log"
 
+    def test_cache_counts_exclude_startup_from_replay_and_handle_empty_samples(self):
+        start = "benchmark: cache start shaders=97/3 pipelines=0/0\n"
+        end = "benchmark: cache end shaders=97/5 pipelines=2/1\n"
+        self.log.write_text(start + end)
+        c = cache_reuse(self.root)
+        self.assertEqual(c["startup"]["shaders"], dict(reused=97, total=100, percent=97))
+        self.assertIsNone(c["startup"]["pipelines"]["percent"])
+        self.assertEqual(c["replay"]["shaders"]["percent"], 0)
+        self.assertEqual(c["replay"]["pipelines"], dict(reused=2, total=3, percent=66.67))
+        diagnostic = summary(dict(console="series-x", comparable=False, cache_reuse=c,
+                                  performance=dict(reason="Insufficient timing coverage")))
+        self.assertIn("66.67% (2/3)", diagnostic)
+        for log in ("", start, end + start, start + start + end,
+                    start + end.replace("97/5", "96/5")):
+            self.log.write_text(log)
+            self.assertIsNone(cache_reuse(self.root))
+
     def test_progress_requires_committed_saves_but_no_player_actions(self):
-        times = {1: 1, 12587: 3_000_000, 22822: 4_000_000, 31304: 6_000_000}
+        times = {1: 1, 12538: 3_000_000, 22708: 4_000_000, 31298: 6_000_000}
 
         def commit(name, version, stamp):
             manifest = self.root / "data/title/saves/user/game" / (name + "~abc") / version / "manifest"
@@ -51,6 +72,8 @@ class BenchReportTest(unittest.TestCase):
         commit("Player", "v4", 12)
         commit("SARC0015", "v1", 15)
         commit("SARC0015", "v2.new", 15)
+        self.assertEqual(len(check()), 2)
+        (self.root / "first-mission-us.txt").write_text("11700000")
         self.assertEqual(len(check()), 1)
         mission = commit("SARC0015", "v2", 9)
         self.assertEqual(len(check()), 1)
@@ -59,7 +82,19 @@ class BenchReportTest(unittest.TestCase):
         os.utime(mission, (22, 22))
         self.assertEqual(len(check()), 1)
 
-    def test_window_crossing_handoff_and_manual_gameplay_do_not_change_score(self):
+    def test_second_save_remains_verifiable_after_boat_replaces_it(self):
+        times = {1: 1, 12538: 3_000_000, 22708: 4_000_000, 31298: 6_000_000}
+        (self.root / "first-mission-us.txt").write_text("11700000")
+        marker = self.root / "second-mission-us.txt"
+        marker.write_text("15000000")
+        checks = progression(self.root, "title", times, configured=True)
+        self.assertEqual(checks["failures"], [])
+        self.assertEqual(checks["mission"], dict(version=2, elapsed_us=5_000_000))
+        for value in ("invalid", "13999999", "16000000"):
+            marker.write_text(value)
+            self.assertTrue(progression(self.root, "title", times, configured=True)["failures"])
+
+    def test_window_crossing_end_of_inputs_and_shutdown_do_not_change_score(self):
         auto = report(1, 19, 9, 270)
         self.gpu.write_text(auto)
         score = measure(self.root)
@@ -67,7 +102,7 @@ class BenchReportTest(unittest.TestCase):
         self.gpu.write_text(auto + report(2, 22, 3, 180) + report(3, 52, 30, 1800)
                             + "GPU report window window=4 captured_unix_us=")
         self.assertEqual(measure(self.root), score)
-        self.log.write_text(LOG.replace("benchmark: handoff", "title: ending (suspended)"))
+        self.log.write_text(LOG.replace("benchmark: end of inputs", "benchmark: handoff"))
         self.assertIsNone(measure(self.root)["rendered_fps"])
 
     def test_title_intervals_exclude_loading_generated_frames_and_ticks(self):
@@ -85,7 +120,7 @@ class BenchReportTest(unittest.TestCase):
         self.assertEqual(lows["0.1%"], dict(frames=11, fps=57.89))
         self.assertEqual(lows["0.01%"], dict(frames=2, fps=20.0))
 
-    def test_worker_samples_and_resource_counters_exclude_manual_play(self):
+    def test_worker_samples_and_resource_counters_exclude_shutdown(self):
         raw = [49000] * 98 + [98000, 100000]
         def window(i, end, cpu, memory):
             data = report(i, end, 5, 100).replace("peak_us=550000", "peak_us=100000")
