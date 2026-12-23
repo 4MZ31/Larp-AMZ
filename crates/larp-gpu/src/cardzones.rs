@@ -110,9 +110,13 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
 mod frame_pacing;
+#[cfg(test)]
+mod timing_test;
+pub(crate) mod probes;
 mod stages;
+pub(crate) use probes::{advance as rt_end, rt_begin, submitted};
 pub use stages::{finish_gpu_reports, lighting_times, pass_times, start_gpu_reports};
-pub(crate) use stages::{stage_times, xess_present_sample};
+pub(crate) use stages::{report_frames, stage_times, xess_present_sample};
 
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
@@ -173,7 +177,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
-    if times() || stage_times() {
+    if times() || report_frames() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -206,6 +210,7 @@ struct Stamps {
     at: *const u64,
     /// The heap's timestamps: the bytes of half of `back`, over 8.
     count: u32,
+    probes: bool,
 }
 
 // Lighting marks outlive their PSO. Share the immutable label without
@@ -266,6 +271,7 @@ struct Marks {
     truncated: bool,
     merged_lighting: u64,
     stage_landed: Option<(usize, u64, u64)>,
+    probes: probes::Probes,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -281,6 +287,7 @@ pub(crate) struct OnList {
     /// from phase entries. The last reserved timestamp begins its capped tail.
     lighting_marks: AtomicU8,
     lighting_pipeline: AtomicU64,
+    has_probes: AtomicU8,
     marks: Mutex<Marks>,
 }
 
@@ -304,6 +311,8 @@ impl OnList {
         m.truncated = false;
         m.merged_lighting = 0;
         m.stage_landed = None;
+        self.has_probes.store(0, Ordering::Relaxed);
+        m.probes.reset();
     }
 }
 
@@ -340,7 +349,7 @@ fn stamps(count: u32) -> Option<Stamps> {
         back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
-    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
+    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count, probes: false })
 }
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
@@ -515,7 +524,16 @@ fn record_mark(
         m.on = stage_times() || times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             let extra = if lighting_times() { u32::from(LIGHTING_DETAIL_LIMIT) + 1 } else { 0 };
-            m.stamps = stamps(limit() as u32 + extra + 2);
+            let base = limit() as u32 + extra + 2;
+            let probe = stage_times() && crate::incident::enabled();
+            m.stamps = if probe {
+                stamps(base + probes::EXTRA).map(|mut stamps| {
+                    stamps.probes = true;
+                    stamps
+                }).or_else(|| stamps(base))
+            } else {
+                stamps(base)
+            };
             m.on = m.stamps.is_some();
         }
     }
@@ -568,6 +586,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
         }
         list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
     }
+    m.probes.resolve(list, stamps);
     (m.closed, m.probed) = (count as usize + 1, probed);
 }
 
@@ -755,7 +774,7 @@ impl OwnerLanded {
         if !times() {
             return;
         }
-        landed_on(crate::queues::GRAPHICS, &self.zones, self.sent);
+        landed_on(crate::queues::GRAPHICS, &self.zones, self.sent, 0);
         self.zones.reset();
     }
 }
@@ -895,7 +914,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
-        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
+        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent }, 0);
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
 }
@@ -937,25 +956,30 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// After the card ran `list` on host queue `queue`, lists in the order it
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
-pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
-    sync_stages_landed(queue, list);
+pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending, number: u64) {
+    sync_stages_landed(queue, list, number);
     if !on() {
         return;
     }
-    landed_on(queue, &list.zones, sent);
+    landed_on(queue, &list.zones, sent, number);
 }
 
 /// Called only after the actual submission fence has completed, while the
 /// list and its timestamp buffer still belong to that submission.
-pub(crate) fn sync_stages_landed(queue: usize, list: &HostList) {
+pub(crate) fn sync_stages_landed(queue: usize, list: &HostList, number: u64) {
     if stage_times() {
-        stages::landed(queue, &list.zones);
+        stages::landed(queue, list, number);
     }
 }
 
 /// [`landed`] for a list whose marks are `zones`.
-fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
+fn landed_on(queue: usize, zones: &OnList, sent: Sending, number: u64) {
     let m = zones.marks();
+    // Check here too. A new execution can be submitted after the stage
+    // reader released this lock. Layer-only lists have no command probes.
+    if !m.probes.valid(number, queue) {
+        return;
+    }
     let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
         return;
     };
@@ -1161,11 +1185,11 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
 pub(crate) fn report(frame_intervals_us: Vec<u32>) {
-    if !times() && !stage_times() {
+    if !times() && !report_frames() {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed);
-    if stage_times() {
+    if report_frames() {
         stages::report(frames, frame_intervals_us);
     }
     if !times() {

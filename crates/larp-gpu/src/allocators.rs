@@ -233,7 +233,9 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
+    let watch = crate::incident::enabled().then(std::time::Instant::now);
     let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let reused = kept.is_some();
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -248,6 +250,12 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
         }
     };
     lock(&pooled).taken = taken;
+    if let Some(t) = watch {
+        let us = t.elapsed().as_micros() as u64;
+        if !reused || us >= 250 {
+            crate::incident::emit("allocator_take", 0, 255, [us, kind as u64, reused as u64, 0, 0, 0]);
+        }
+    }
     Ok(pooled)
 }
 

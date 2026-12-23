@@ -1372,6 +1372,51 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
     }
 }
 
+/// Observe a final binding on an already live list. Unlike find, do not
+/// touch usage stamps, start a frame set, retire a stale view or wait for
+/// publication. A missed sample is preferable to changing the next bind.
+pub(crate) fn observe(r: &Record, live: &Live) -> Option<Taken> {
+    if live.serial() == 0 {
+        return None;
+    }
+    let kind = r.generation >> KIND_SHIFT;
+    if kind == 0 {
+        let e = entry_made(r.i)?;
+        let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
+        return Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+    }
+    if kind == PLACED && let Some(c) = carried(r) {
+        return take_carried(&c);
+    }
+    if !matches!(kind, PLACED | MIP) {
+        return None;
+    }
+    let key = u64::from(r.generation) << 32 | u64::from(r.i);
+    if let Some((i, generation)) = carried_entry(r)
+        && let Some(e) = PLACED_TABLE.made(i)
+        && let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(key))
+    {
+        return Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+    }
+    // Never enter the per-recorder fallback: begin() can change its set.
+    let shared = shard(key).try_lock().ok()?;
+    let found = shared.as_ref()?.get(&key)?;
+    (!found.met.load(Acquire)).then(|| Taken::kept(found, Found::Fallback, false))
+}
+
+#[test]
+fn optional_probe_skips_a_busy_shard_without_changing_the_list() {
+    let record = Record { i: 17, generation: MIP << KIND_SHIFT, carried: [0; 5] };
+    let key = u64::from(record.generation) << 32 | u64::from(record.i);
+    let mut live = Live::default();
+    assert!(observe(&record, &live).is_none());
+    assert_eq!(live.serial(), 0);
+    let serial = live.begin();
+    let _busy = shard(key).lock().unwrap_or_else(|e| e.into_inner());
+    assert!(observe(&record, &live).is_none());
+    assert_eq!(live.serial(), serial);
+}
+
 /// The staged view record `r` names, if there is one now; none made. For
 /// the list `live`, as [`take`].
 pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {

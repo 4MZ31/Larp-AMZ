@@ -436,6 +436,7 @@ pub fn wait_for_previous() {
 fn end() {
     larp_gpu::log_xess_session_end();
     larp_gpu::finish_gpu_reports();
+    larp_gpu::incident::finish();
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.

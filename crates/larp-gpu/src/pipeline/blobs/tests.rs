@@ -142,6 +142,120 @@ fn entry(store: &Store) -> PathBuf {
     path_of(store.entries.as_deref().unwrap(), PSO)
 }
 
+fn packed(root: &Path) -> Store {
+    let store = disk(root, A);
+    let dir = store.entries.as_ref().unwrap();
+    write(dir, PSO, BLOB_A, false);
+    write(dir, "ffffffffffffffffffffffffffffffff", &blob(1024), false);
+    assert_eq!(small::prepare::build(dir), 1);
+    store.small.load(dir);
+    assert!(store.small.get(PSO).is_some());
+    store
+}
+
+#[test]
+fn small_blob_pack_warms_once_then_reads_without_io_and_never_masks_a_repair() {
+    let scratch = Scratch::new();
+    let store = packed(&scratch.0);
+    let driver = Driver::default();
+    // Both startup paths. A retained PSO checks the stamp directly, a
+    // skipped PSO checks it when it would have done the ordinary stat.
+    assert!(!driver.request(&store, BLOB_A, false));
+    assert!(driver.request(&store, BLOB_A, true));
+    fs::remove_file(entry(&store)).unwrap();
+    assert!(matches!(read(&store, PSO, false), Found::Absent));
+    assert!(!driver.request(&store, BLOB_A, false));
+    assert!(!driver.request(&store, BLOB_B, false));
+    assert!(store.small.get(PSO).is_none());
+    await_persistence(&store, BLOB_B);
+    assert!(!driver.request(&store, BLOB_B, false));
+    driver.assert_calls(&[
+        Call::Accepted(BLOB_A), Call::Accepted(BLOB_A), Call::Rejected(BLOB_A),
+        Call::Compiled, Call::Accepted(BLOB_B),
+    ]);
+}
+
+#[test]
+fn small_blob_pack_respects_missing_changed_pending_and_low_memory() {
+    let scratch = Scratch::new();
+    let store = packed(&scratch.0);
+    let dir = store.entries.as_ref().unwrap();
+    store.pending.lock().unwrap().insert(PSO.into(), Arc::from(BLOB_B));
+    assert!(matches!(read(&store, PSO, true), Found::Blob(b) if &*b == BLOB_B));
+    store.pending.lock().unwrap().clear();
+    fs::remove_file(entry(&store)).unwrap();
+    assert!(matches!(read(&store, PSO, true), Found::Absent));
+    let different = b"a different sized entry";
+    write(dir, PSO, different, true);
+    assert!(store.on_disk(PSO));
+    assert!(store.small.get(PSO).is_none());
+    assert!(matches!(read(&store, PSO, true), Found::Blob(b) if &*b == different));
+    let pool = small::Pool::default();
+    pool.load(dir);
+    let held = pool.get(PSO).unwrap();
+    pool.trim(false);
+    assert!(pool.get(PSO).is_some());
+    pool.trim(true);
+    pool.load(dir);
+    assert!(pool.get(PSO).is_none());
+    assert!(held.checked(dir, PSO).is_none());
+}
+
+#[test]
+fn small_blob_pack_reconstructs_different_sizes_and_outlives_pressure() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let dir = store.entries.as_ref().unwrap();
+    let mut records = Vec::new();
+    for (i, n) in [1, 21, 21, 21, 21, 954, 954, 992, 992].into_iter().enumerate() {
+        let key = format!("{i:032x}");
+        let mut value = vec![47; n];
+        if i % 2 == 0 {
+            value[i % n] = i as u8;
+        }
+        write(dir, &key, &value, true);
+        records.push((key, value));
+    }
+    assert_eq!(small::prepare::build(dir), records.len());
+    store.small.load(dir);
+    store.small.trim(false);
+    let held: Vec<_> = records.iter().map(|(key, _)| store.small.get(key).unwrap()).collect();
+    store.small.trim(true);
+    for ((key, bytes), entry) in records.iter().zip(held) {
+        assert!(store.small.get(key).is_none());
+        assert_eq!(&*entry.checked(dir, key).unwrap(), bytes.as_slice());
+    }
+}
+
+#[test]
+fn small_blob_pack_rejects_wrong_scope_corruption_and_truncation() {
+    let scratch = Scratch::new();
+    let store = packed(&scratch.0);
+    let dir = store.entries.as_ref().unwrap();
+    let path = dir.join(small::FILE);
+    for identity in [
+        WindowsIdentity { adapter: [0; 32], ..A },
+        WindowsIdentity { driver: 20, ..A },
+        WindowsIdentity { pix: true, ..A },
+    ] {
+        let other = disk(&scratch.0, identity);
+        let target = other.entries.as_ref().unwrap();
+        fs::create_dir_all(target).unwrap();
+        fs::copy(&path, target.join(small::FILE)).unwrap();
+        other.small.load(target);
+        assert!(other.small.get(PSO).is_none());
+    }
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[40] = b'f'; // another valid name, inner VICBLOB1 unchanged
+    for bad in [&bytes[..], &bytes[..bytes.len() - 1]] {
+        fs::write(&path, bad).unwrap();
+        let fallback = disk(&scratch.0, A);
+        fallback.small.load(dir);
+        assert!(fallback.small.get(PSO).is_none());
+        assert!(matches!(read(&fallback, PSO, true), Found::Blob(b) if &*b == BLOB_A));
+    }
+}
+
 fn await_persistence(store: &Store, blob: &[u8]) {
     let path = entry(store);
     let bytes = [header(blob).as_slice(), blob].concat();

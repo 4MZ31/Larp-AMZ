@@ -16,6 +16,13 @@ use timeline::Replay;
 const MAGIC: &[u8] = b"LARPPAD1";
 const LIMIT: usize = 1_000_000;
 const REFERENCE_TICKS: usize = 32_966;
+
+// Reserve before timing starts. Leave room for repeated readings at faster
+// simulation rates. This is a capacity hint only, never a new replay limit.
+fn replay_capacity(ticks: usize) -> usize {
+    ticks + ticks / 4
+}
+
 // Full input stream including the LARPPAD1 header.
 const REFERENCE_BLAKE3: &str = "1706a4b82c257a89cca0b636d642f316feb28da410dbc09d3419c81fa0cd617a";
 const PRESS: Duration = Duration::from_millis(250);
@@ -149,12 +156,30 @@ struct ViewSample {
 }
 
 type ViewSlot = Mutex<Option<(Instant, larp_gpu::dlssfg::Camera)>>;
-static LAST_VIEW: ViewSlot = Mutex::new(None);
+// A camera from the end of a neutral leg must never supply the first
+// views.csv sample of the next active leg, even when it is still fresh.
+struct Views {
+    active: ViewSlot,
+    neutral: ViewSlot,
+}
+
+impl Views {
+    fn slot(&self, active: bool) -> &ViewSlot {
+        if active { &self.active } else { &self.neutral }
+    }
+}
+
+static LAST_VIEW: Views = Views { active: Mutex::new(None), neutral: Mutex::new(None) };
+static ACTIVE_LEG: AtomicBool = AtomicBool::new(false);
 static OBSERVE_VIEW: AtomicBool = AtomicBool::new(false);
+
+fn observe_camera(active: bool, incidents: bool, baseline: bool) -> bool {
+    active || (incidents && !baseline)
+}
 
 fn observe_view(view: larp_gpu::dlssfg::Camera) {
     if OBSERVE_VIEW.load(Ordering::Relaxed)
-        && let Ok(mut slot) = LAST_VIEW.try_lock()
+        && let Ok(mut slot) = LAST_VIEW.slot(ACTIVE_LEG.load(Ordering::Relaxed)).try_lock()
     {
         *slot = Some((Instant::now(), view));
     }
@@ -224,8 +249,14 @@ impl Run {
             }
             _ => return Err(io::Error::other("expected record or replay mode")),
         };
+        let capacity = replay
+            .as_ref()
+            .map_or(0, |r| replay_capacity(r.times.len()));
         Ok(Self {
             configured: replay.is_some() && dir.join("configured").is_file(),
+            frames: Vec::with_capacity(capacity),
+            applied: Vec::with_capacity(capacity),
+            views: Vec::with_capacity(capacity / 4),
             dir,
             replay,
             ..Self::default()
@@ -300,6 +331,7 @@ impl Run {
     }
 
     fn step(&mut self, hub: &Hub, time: Instant, frame: u64) -> io::Result<bool> {
+        let mut neutral_view = None;
         let pad = if let Some(recording) = &mut self.replay {
             // Stop only on the following tick so the last reading is available
             // for the entire final simulation, including its input jobs.
@@ -307,9 +339,15 @@ impl Run {
                 return Ok(false);
             };
             let active = recording.in_active_leg();
-            OBSERVE_VIEW.store(active, Ordering::Relaxed);
-            if active && let Some(view) = take_view(&LAST_VIEW, self.frames.len(), time) {
-                self.views.push(view);
+            let observe = observe_camera(active, larp_gpu::incident::enabled(), larp_gpu::incident::baseline_021());
+            ACTIVE_LEG.store(active, Ordering::Relaxed);
+            OBSERVE_VIEW.store(observe, Ordering::Relaxed);
+            if observe && let Some(view) = take_view(LAST_VIEW.slot(active), self.frames.len(), time) {
+                if active {
+                    self.views.push(view);
+                } else {
+                    neutral_view = Some(view);
+                }
             }
             pad
         } else {
@@ -330,6 +368,22 @@ impl Run {
             return Err(io::Error::other("published reading differs from input"));
         }
         let elapsed = time.duration_since(*self.start.get_or_insert(time));
+        if let Some(replay) = &self.replay
+            && larp_gpu::incident::enabled()
+            && let Some((source, phase)) = replay.incident_position()
+        {
+            larp_gpu::incident::progress(source, phase);
+            // Associate only a fresh observation consumed by this poll. The
+            // token is the poll's context, not a GPU execution timestamp.
+            let active_view = self.views.last().filter(|v| v.tick == self.frames.len());
+            if let Some(v) = neutral_view.as_ref().or(active_view) {
+                larp_gpu::incident::camera(
+                    frame,
+                    v.position.map(f64::from),
+                    v.forward.map(f64::from),
+                );
+            }
+        }
         self.applied.push(actual);
         self.frames.push((elapsed.as_micros() as u64, frame));
         Ok(true)
@@ -607,6 +661,69 @@ pub fn tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_reservation_covers_observed_polls_and_views() {
+        fn growths<T>(capacity: usize, count: usize, item: impl Fn() -> T) -> (usize, usize) {
+            let mut vec = Vec::with_capacity(capacity);
+            let mut growths = 0;
+            for _ in 0..count {
+                growths += usize::from(vec.len() == vec.capacity());
+                vec.push(item());
+            }
+            (growths, vec.capacity() * size_of::<T>())
+        }
+
+        fn profile(capacity: usize) -> (usize, usize) {
+            let polls = 33_371;
+            [
+                growths(capacity, polls, PadState::default),
+                growths(capacity, polls, || 0usize),
+                growths(capacity, polls, || (0u64, 0u64)),
+                growths(capacity / 4, 8_727, || ViewSample {
+                    tick: 0,
+                    age_us: 0,
+                    position: [0.; 3],
+                    forward: [0.; 3],
+                }),
+            ]
+            .into_iter()
+            .fold((0, 0), |(n, size), (g, b)| (n + g, size + b))
+        }
+
+        let capacity = replay_capacity(REFERENCE_TICKS);
+        let before = profile(0);
+        let after = profile(capacity);
+        eprintln!("replay vectors (growths, capacity bytes): {before:?} -> {after:?}");
+        assert!(before.0 > 0);
+        assert_eq!(after.0, 0);
+        assert_eq!(replay_capacity(0), 0);
+    }
+
+    #[test]
+    fn camera_neutral_capture_is_incident_only_and_cannot_seed_the_active_leg() {
+        for incidents in [false, true] {
+            for baseline in [false, true] {
+                assert!(observe_camera(true, incidents, baseline));
+                assert_eq!(observe_camera(false, incidents, baseline), incidents && !baseline);
+            }
+        }
+        let now = Instant::now();
+        let camera = larp_gpu::dlssfg::Camera {
+            matrix: [[0.; 4]; 4],
+            near: 0.1,
+            far: 1000.,
+            fov_degrees: 60.,
+            aspect: 1.,
+        };
+        let views = Views { active: Mutex::new(None), neutral: Mutex::new(None) };
+        *views.slot(false).lock().unwrap() = Some((now, camera));
+        assert!(take_view(views.slot(true), 1, now).is_none());
+        assert_eq!(take_view(views.slot(false), 1, now).unwrap().tick, 1);
+        *views.slot(true).lock().unwrap() = Some((now, camera));
+        assert!(take_view(views.slot(false), 2, now).is_none());
+        assert_eq!(take_view(views.slot(true), 2, now).unwrap().tick, 2);
+    }
 
     #[test]
     fn camera_sample_is_fresh_consumed_once_and_never_waits() {

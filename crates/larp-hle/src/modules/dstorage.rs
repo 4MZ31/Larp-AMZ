@@ -28,10 +28,12 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use larp_formats::bcpack::{self, Tables};
+use larp_gpu::incident;
 use larp_gpu::mips::Destination;
 
 mod destinations;
@@ -176,10 +178,11 @@ extern "system" fn create_status_array(
         iid = iid_text(iid),
         "dstorage: status array"
     );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    static NEXT_ARRAY: AtomicU32 = AtomicU32::new(1);
+    let entries = (0..capacity).map(|_| StatusEntry::default()).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray { entries, id: NEXT_ARRAY.fetch_add(1, Ordering::Relaxed) },
     );
     put(out, array)
 }
@@ -302,26 +305,53 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 // Status arrays.
 
+/// A single acquire must see the result and its matching poll generation.
+/// The low word is the title's HRESULT (initially S_OK), the high word
+/// distinguishes successive uses of the same slot in incident capture.
+#[derive(Default)]
+struct StatusEntry(AtomicU64);
+
+impl StatusEntry {
+    fn publish(&self, result: HRESULT, generation: u32) {
+        let value = (u64::from(generation) << 32) | u64::from(result as u32);
+        self.0.store(value, Ordering::Release);
+    }
+
+    fn snapshot(&self) -> (HRESULT, u32) {
+        let value = self.0.load(Ordering::Acquire);
+        (value as HRESULT, (value >> 32) as u32)
+    }
+}
+
 struct StatusArray {
-    entries: Box<[AtomicI32]>,
+    entries: Box<[StatusEntry]>,
+    id: u32,
 }
 
 type Array = *mut Instance<StatusArray>;
 
+fn status_snapshot(this: Array, index: u32) -> (u32, HRESULT, u32) {
+    // SAFETY: an array we created and the title still holds.
+    let array = &unsafe { &*this }.state;
+    let (result, generation) = array.entries.get(index as usize)
+        .map_or((E_INVALIDARG, 0), StatusEntry::snapshot);
+    (array.id, result, generation)
+}
+
 /// The result of the requests before entry `index`: pending, the first
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
-    // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+    status_snapshot(this, index).1
 }
 
-/// The title polls this (entry 0, a `Sleep(1)` loop) and never
-/// reads the result itself.
+/// The title can poll entry zero millions of times in a single batch.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
-    status_result(this, index) != E_PENDING
+    let (array, result, generation) = status_snapshot(this, index);
+    let done = result != E_PENDING;
+    if incident::enabled() {
+        stats::poll(array, index, generation, done);
+    }
+    done
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -528,7 +558,27 @@ fn scheduler() -> Option<&'static Scheduler> {
 
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
-        self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+        let start = incident::deep().then(Instant::now);
+        let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(start) = start {
+            let us = start.elapsed().as_micros() as u64;
+            if us >= 500 {
+                incident::emit("storage_lock", 0, 255, [us, lanes.staged, lanes.staging, 0, 0, 0]);
+            }
+        }
+        lanes
+    }
+
+    fn wait<'a>(&self, lanes: MutexGuard<'a, Lanes>, id: u64, kind: &'static str) -> MutexGuard<'a, Lanes> {
+        let start = incident::enabled().then(Instant::now);
+        let lanes = self.finished.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        if let Some(start) = start {
+            let us = start.elapsed().as_micros() as u64;
+            if us >= 4_000 || incident::deep() {
+                incident::emit(kind, 0, 255, [id, us, lanes.staged, lanes.staging, 0, 0]);
+            }
+        }
+        lanes
     }
 }
 
@@ -561,6 +611,8 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
+    // Owned by this worker. A request can only borrow it until execute returns.
+    let mut scratch = Vec::new();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -568,8 +620,9 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        let started = incident::enabled().then(Instant::now);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = execute(&job.request, job.into.as_ref(), &mut scratch, job.seq);
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -585,10 +638,15 @@ fn work(scheduler: &'static Scheduler) {
         // (`Lanes::finish`): a view the title writes after the status never
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
+        let mut landing_us = 0;
         if let Some(into) = job.into.take() {
+            let at = (started.is_some() && matches!(into, Destination::Buffer(_))).then(Instant::now);
             larp_gpu::mips::landed(into, result.is_ok());
+            if let Some(at) = at {
+                landing_us = at.elapsed().as_micros() as u64;
+            }
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        stats::finished(&job, *result.as_ref().unwrap_or(&Served::Failed), started, landing_us);
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -705,7 +763,7 @@ impl Lanes {
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
-            lane.flush();
+            lane.flush(job.lane);
         }
     }
 
@@ -731,6 +789,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let first = self.next_seq;
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -742,7 +801,13 @@ impl Lanes {
                 }
             }
         }
-        lane.flush();
+        let count = self.next_seq - first;
+        if incident::enabled() && count != 0 && (count >= 64 || incident::deep()) {
+            incident::emit("storage_submit", 0, 255, [
+                id, first, count, lane.reads.len() as u64, lane.running.len() as u64, self.staged,
+            ]);
+        }
+        lane.flush(id);
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
 }
@@ -768,7 +833,7 @@ impl Lane {
     }
 
     /// Writes the status entries whose earlier reads have all finished.
-    fn flush(&mut self) {
+    fn flush(&mut self, lane: u64) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
@@ -781,9 +846,20 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            status.entry().publish(first.unwrap_or(S_OK), status.generation);
+            if incident::enabled() && let Some(start) = status.submitted.0 {
+                let elapsed = start.elapsed().as_micros() as u64;
+                if elapsed >= 4_000 || incident::deep() || first.is_some() {
+                    // SAFETY: status owns a reference until the end of this iteration.
+                    let array = unsafe { &*status.array }.state.id;
+                    // Storage has no D3D submission. Link this completion to
+                    // storage_poll.e even if the title already reused the slot.
+                    incident::emit("storage_status", u64::from(status.generation), 255, [
+                        lane, seq, u64::from(array), u64::from(status.index), elapsed,
+                        u64::from(first.unwrap_or(S_OK) as u32),
+                    ]);
+                }
+            }
             stats::status_written(status.submitted);
         }
     }
@@ -837,10 +913,7 @@ fn close_lane(id: u64) {
     }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait(lanes, id, "storage_close");
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
@@ -922,6 +995,7 @@ enum Command {
 struct Status {
     array: Array,
     index: u32,
+    generation: u32,
     /// When the title submitted it.
     submitted: Stamp,
 }
@@ -933,7 +1007,7 @@ impl Drop for Status {
 }
 
 impl Status {
-    fn entry(&self) -> &AtomicI32 {
+    fn entry(&self) -> &StatusEntry {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
@@ -959,13 +1033,22 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
-    entry.store(E_PENDING, Ordering::Release);
+    // Allocate one tag per captured status, never per poll. Zero retains
+    // the original untagged timing path for same-binary comparisons.
+    static GENERATION: AtomicU32 = AtomicU32::new(1);
+    let generation = if incident::enabled() && !incident::baseline_021() {
+        GENERATION.fetch_add(1, Ordering::Relaxed)
+    } else {
+        0
+    };
+    entry.publish(E_PENDING, generation);
     add_ref_instance(array);
     queue(
         this,
         Command::Status(Status {
             array,
             index,
+            generation,
             submitted: Stamp::now(),
         }),
     );
@@ -1020,10 +1103,7 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait(lanes, id, "storage_full");
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1075,7 +1155,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(request: &Request, into: Option<&Destination>, scratch: &mut Vec<u8>, seq: u64) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1119,9 +1199,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            Some(data)
+            Some(read_source(request, scratch).map_err(|hr| fail(hr, "reading the plain source"))?)
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -1137,12 +1215,12 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get(seq)));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
+            let n = unpacked_source(request, bc, scratch)
                 .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
@@ -1156,7 +1234,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
+    let source = unpacked_source(request, bc, scratch)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
@@ -1194,8 +1272,8 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
+fn unpacked_source<'a>(request: &Request, bc: u8, scratch: &'a mut Vec<u8>) -> Result<Cow<'a, [u8]>, HRESULT> {
+    let source = read_source(request, scratch).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
@@ -1291,14 +1369,31 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// Four 64 KiB pages per worker at most, independent of the staging gate.
+/// Larger requests retain no extra memory after the job.
+const SOURCE_RETAIN: usize = 256 << 10;
+
+/// Plain and compressed file requests share a bounce buffer. read_from
+/// fills the entire slice or fails, so a short read never exposes old bytes.
+fn read_source<'a>(request: &Request, scratch: &'a mut Vec<u8>) -> Result<Cow<'a, [u8]>, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+        return Ok(Cow::Borrowed(bytes));
+    }
+    file_source(request, scratch, !incident::reference())
+}
+
+fn file_source<'a>(request: &Request, scratch: &'a mut Vec<u8>, reuse: bool) -> Result<Cow<'a, [u8]>, HRESULT> {
+    let size = request.source_size as usize;
+    if reuse && size <= SOURCE_RETAIN {
+        if scratch.len() < size {
+            *scratch = vec![0; size.next_power_of_two()];
+        }
+        let bytes = &mut scratch[..size];
+        read_into(request, bytes)?;
         return Ok(Cow::Borrowed(bytes));
     }
     let mut bytes = vec![0; size];
@@ -1534,6 +1629,68 @@ mod queue_tests {
         }
     }
 
+    // Read the test executable itself, without title files, writes or a cache.
+    fn with_file_request(f: impl FnOnce(Request, u64)) {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let len = file.metadata().unwrap().len();
+        let source = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id: None });
+        let mut req = test_req(0, 0);
+        req.source = source;
+        f(req, len);
+        assert_eq!(release(source.cast::<Instance<File>>()), 0);
+    }
+
+    #[test]
+    fn source_scratch_reuses_only_complete_reads_and_keeps_outliers_temporary() {
+        with_file_request(|mut req, len| {
+            let mut scratch = Vec::new();
+            for size in [0, 7, 8193, SOURCE_RETAIN, 1500, SOURCE_RETAIN + 1] {
+                req.source_size = size as u32;
+                req.offset = 23;
+                let expected = file_source(&req, &mut Vec::new(), false).unwrap().into_owned();
+                let bytes = file_source(&req, &mut scratch, true).unwrap();
+                assert_eq!(bytes.as_ref(), expected);
+                assert_eq!(matches!(bytes, Cow::Borrowed(_)), size <= SOURCE_RETAIN);
+                assert!(scratch.capacity() <= SOURCE_RETAIN);
+            }
+            let address = scratch.as_ptr();
+            req.offset = len - 8;
+            req.source_size = 9;
+            assert_eq!(file_source(&req, &mut scratch, true).unwrap_err(), END_OF_FILE);
+            req.offset = 0;
+            req.source_size = 4096;
+            let expected = file_source(&req, &mut Vec::new(), false).unwrap().into_owned();
+            assert_eq!(file_source(&req, &mut scratch, true).unwrap().as_ref(), expected);
+            assert_eq!(scratch.as_ptr(), address);
+        });
+    }
+
+    #[test]
+    #[ignore = "warm local file reads, run alone with --nocapture"]
+    fn benchmark_source_scratch() {
+        use std::{hint::black_box, time::Instant};
+        with_file_request(|mut req, _| {
+            for size in [4096, 65536, 262144] {
+                req.source_size = size;
+                let mut scratch = Vec::new();
+                let baseline = file_source(&req, &mut scratch, false).unwrap().into_owned();
+                assert_eq!(file_source(&req, &mut scratch, true).unwrap().as_ref(), baseline);
+                let mut ns = [Vec::with_capacity(501), Vec::with_capacity(501)];
+                for i in 0..501 {
+                    for reuse in [i % 2 == 0, i % 2 != 0] {
+                        let start = Instant::now();
+                        drop(black_box(file_source(&req, &mut scratch, reuse).unwrap()));
+                        ns[reuse as usize].push(start.elapsed().as_nanos());
+                    }
+                }
+                for (reuse, mut ns) in ns.into_iter().enumerate() {
+                    ns.sort_unstable();
+                    println!("source_scratch bytes={size} reuse={reuse} samples=501 median_ns={} p99_ns={}", ns[250], ns[495]);
+                }
+            }
+        });
+    }
+
     #[test]
     fn submit_keeps_command_capacity_and_global_read_order_across_batches() {
         let mut lanes = test_lanes(32 << 20);
@@ -1581,8 +1738,20 @@ mod queue_tests {
 
     fn test_status(array: Array, index: u32) -> Command {
         add_ref_instance(array);
-        unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
-        Command::Status(Status { array, index, submitted: Stamp::now() })
+        unsafe { &*array }.state.entries[index as usize].publish(E_PENDING, 1);
+        Command::Status(Status { array, index, generation: 1, submitted: Stamp::now() })
+    }
+
+    #[test]
+    fn storage_poll_generation_preserves_all_hresult_bits() {
+        let entry = StatusEntry::default();
+        assert_eq!(entry.snapshot(), (S_OK, 0));
+        for generation in [1, u32::MAX, 0] {
+            for result in [E_PENDING, E_INVALIDARG, END_OF_FILE, S_OK] {
+                entry.publish(result, generation);
+                assert_eq!(entry.snapshot(), (result, generation));
+            }
+        }
     }
 
     #[test]
@@ -1799,7 +1968,7 @@ mod queue_tests {
         lanes.finish(&resumed, Ok(()));
     }
 
-    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
+    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8, Destination) {
         let handle = larp_gpu::mips::hand_out(&larp_gpu::mips::Range {
             kind: larp_gpu::mips::Kind::Whole,
             texinfo: 0x1000,
@@ -1814,17 +1983,17 @@ mod queue_tests {
         let ptr = larp_gpu::mips::read_into(handle, 0, len);
         larp_gpu::mips::issued(handle);
         assert!(larp_gpu::mips::reads_pending(handle));
-        assert!(matches!(
-            larp_gpu::mips::destination(ptr as usize, len as usize),
-            Destination::Buffer(_)
-        ));
-        (handle, ptr)
+        // Pin only the allocation, not its registration. Otherwise another
+        // parallel test can reuse the freed address before we check removal.
+        let pin = larp_gpu::mips::destination(ptr as usize, len as usize);
+        assert!(matches!(pin, Destination::Buffer(_)));
+        (handle, ptr, pin)
     }
 
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
         let q = queue_for_test();
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _pin) = mip_handle_with_buffer(64);
         let req = Request {
             options: MEMORY_SOURCE,
             destination: ptr.cast(),
@@ -1855,7 +2024,7 @@ mod queue_tests {
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
         let q = queue_for_test();
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _pin) = mip_handle_with_buffer(64);
         let scheduler = scheduler().unwrap();
 
         // Reserve 1 byte of staging while submitting a read whose staging size
@@ -1912,7 +2081,7 @@ mod queue_tests {
         let q = queue_for_test();
         close(q);
 
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _pin) = mip_handle_with_buffer(64);
         let req = Request {
             options: MEMORY_SOURCE,
             destination: ptr.cast(),

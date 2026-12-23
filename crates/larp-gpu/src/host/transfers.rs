@@ -25,15 +25,22 @@ impl Timer {
         }
     }
 
-    pub(super) fn waited(mut self, queue: usize, source: usize) {
+    pub(super) fn waited(mut self, queue: usize, source: usize, target: u64, completed: u64) {
         if self.0.is_none() {
             return;
         }
+        let before = self.0;
         self.mark(match queue {
             queues::GRAPHICS => &waits::GRAPHICS_WAIT,
             queues::COMPUTE => &waits::COMPUTE_WAIT,
             _ => &waits::COPY_WAIT,
         });
+        if crate::incident::enabled() && let (Some(a), Some(b)) = (before, self.0) {
+            let us = b.duration_since(a).as_micros() as u64;
+            // Keep the fence values even when the host Wait call returns immediately.
+            crate::incident::emit("queue_wait", 0, queue as u8,
+                [us, source as u64, target, completed, super::submissions().0, 0]);
+        }
         WAITS[source].fetch_add(1, Relaxed);
     }
 }
@@ -85,6 +92,9 @@ pub(crate) fn mip_precreate(elapsed: std::time::Duration, outcome: Precreation) 
 
 pub(crate) fn arena_retry(wait: std::time::Duration, reused: bool) {
     let ns = wait.as_nanos() as u64;
+    if ns >= 250_000 || crate::incident::deep() {
+        crate::incident::emit("arena_wait", 0, 255, [ns / 1000, reused as u64, 0, 0, 0, 0]);
+    }
     let [creates, reuses, total, peak] = &ARENA_RETRIES;
     (if reused { reuses } else { creates }).fetch_add(1, Relaxed);
     total.fetch_add(ns, Relaxed);

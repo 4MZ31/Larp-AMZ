@@ -14,7 +14,9 @@ use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::time::Instant;
 
+use larp_gpu::incident;
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
@@ -263,7 +265,9 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
+    let start = incident::enabled().then(Instant::now);
     let mut state = lock(connection);
+    let lock_us = start.map(|t| t.elapsed().as_micros() as u64);
     let stream = id.stream as usize;
     if stream >= state.streams.len() {
         return INVALID_STREAM;
@@ -344,6 +348,15 @@ pub extern "system" fn XApuEnqueueCommand(
     if id.options & SIGNAL != 0 && !connection.event.is_null() {
         // SAFETY: our event.
         unsafe { SetEvent(connection.event) };
+    }
+    drop(state);
+    if let (Some(t), Some(lock_us)) = (start, lock_us) {
+        let us = t.elapsed().as_micros() as u64;
+        if us >= 4_000 || (incident::deep() && us >= 500) {
+            incident::emit("apu_command", 0, 255, [
+                us, lock_us, u64::from(id.kind), u64::from(id.stream), u64::from(id.options & SIGNAL != 0), 0,
+            ]);
+        }
     }
     S_OK
 }

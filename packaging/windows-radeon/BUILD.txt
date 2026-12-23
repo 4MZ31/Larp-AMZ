@@ -1,16 +1,16 @@
-Larp-AMZ 0.1.3 | Windows x64
-Public source https://github.com/4MZ31/Larp-AMZ/tree/v0.1.3
-Release https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.1.3
+Larp-AMZ 0.2.6 | Windows x64
+Public source https://github.com/4MZ31/Larp-AMZ/tree/v0.2.6
+Release https://github.com/4MZ31/Larp-AMZ/releases/tag/v0.2.6
 Open LARP-AMZ.exe. See README.md for setup, migration and known limitations.
 Toolchain Rust 1.98.1 x86_64-pc-windows-msvc, locked release builds, LTO disabled, build paths remapped.
-Both Series profiles use bin/larp.exe. The launcher and CLI report version 0.1.3.
+Both Series profiles use bin/larp.exe. The launcher and CLI report version 0.2.6.
 Benchmark preset 2560 x 1440, FSR Native, 60 FPS target, frame generation off, motion blur off.
-Shader and pipeline cache impact from v0.1.2 is NONE. The fast lookup table is specific to the executable.
+Cache impact from v0.1.3 is PARTIAL. Six replacement shaders changed. Keep compatible cache entries.
 The full prologue includes the boat. Compare matching v4 reports only.
 Driver safeguards, including the Radeon glass prepass exclusions, remain active.
 DRED is off by default. See docs/launcher-settings.md and docs/precompile.md.
 Optional d4r components are installed separately. No game files or player data are included.
-SHA-256 LARP-AMZ.exe 120b99b41f8d8299a964a4b967312aabc391a389cf625f0d45c667084eb43829
-SHA-256 bin/larp.exe d91a19729ccfc86e15e5c547e18053aeb18756a56ade926c6531ee6dbc52ac42
+SHA-256 LARP-AMZ.exe 7a0ebf8341b7c9e2210be427eab8087540ae118507b1ce3a5652dd9c94e8027e
+SHA-256 bin/larp.exe 683aa9bf0918f5cd62e5080d3aec2363c66d6c67f718f2b208d2b21c98a21a48
 SHA-256 bin/lighting-unit-w.gs.dxil d7268096efebccd96529ee993ef5bcfd01fbe00d7e2c7164ef97b5baea0d56e5
 SHA-256 bin/radeon/lighting-unit-w.gs.dxil d7268096efebccd96529ee993ef5bcfd01fbe00d7e2c7164ef97b5baea0d56e5

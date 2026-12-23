@@ -14,8 +14,8 @@
 //! `index.bin`, one fixed record per entry (key, where its data record
 //! starts, its lengths, the decoded bytes' CRC-32, the record's own CRC-32),
 //! written after the data record. Both start with the store's identity: a
-//! magic and the BLAKE3 of the store's format, the BCPack decoder's source
-//! and tables, and this module's sources; another identity empties both.
+//! magic and the BLAKE3 of the format, BCPack source, tables and decoding
+//! mode. Another identity empties both.
 //! At the start the index is read whole: a record whose CRC fails or that
 //! points past the data is ignored, a torn record at the end and data no
 //! record names (a run killed while writing) are cut off. A hit reads the
@@ -25,7 +25,7 @@
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
-//! (256 by default).
+//! (256 by default). Leave room on the volume for saves, logs and other caches.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -35,6 +35,9 @@ use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::time::Instant;
+
+use larp_gpu::incident;
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
@@ -434,11 +437,38 @@ fn append_entry(
     Ok(WriteOutcome::Stored)
 }
 
+const DISK_RESERVE: u64 = 2 << 30;
+const DISK_SAMPLE: u64 = 64 << 20;
+
+/// Only the writer samples the volume. Charge both files against one
+/// sample, and recheck before a large record or when the allowance runs out.
+/// Other processes may consume space independently. Write errors still matter.
+fn disk_room(left: &mut u64, need: u64, free: impl FnOnce() -> u64) -> bool {
+    if *left < need {
+        // storage::disk_free uses MAX for an unknown volume. Optional cache
+        // growth must not interpret a failed query as unlimited space.
+        let free = free();
+        let available = if free == u64::MAX { 0 } else { free.saturating_sub(DISK_RESERVE) };
+        *left = available.min(DISK_SAMPLE.max(need));
+    }
+    let Some(rest) = left.checked_sub(need) else { return false };
+    *left = rest;
+    true
+}
+
+fn stop_writing(store: &Store) {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    WRITING.store(false, Release);
+    queue.clear();
+}
+
 /// The writer: appends each queued entry not already stored, data record
 /// first, then its index record, then makes it visible. Stops cleanly after
 /// any write error so late-enqueued entries do not overwrite or spam logs.
 fn write(store: &Store, mut files: Files) {
     let mut write_buf = Vec::new();
+    let mut left = 0;
+    let dir = store.data.parent().expect("store data path has a directory");
     loop {
         let entry = {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,6 +483,13 @@ fn write(store: &Store, mut files: Files) {
                 }
             }
         };
+        let need = (RECORD_HEAD + entry.path.len() + entry.bytes.0.len() + INDEX_RECORD) as u64;
+        if !disk_room(&mut left, need, || crate::modules::storage::disk_free(dir)) {
+            tracing::warn!(reserve_mib = DISK_RESERVE >> 20, need,
+                "dstorage store: low or unknown disk space, keeping existing entries read-only for this run");
+            stop_writing(store);
+            return;
+        }
         match append_entry(store, &mut files, &entry, &mut write_buf) {
             Ok(WriteOutcome::Stored) => {}
             Ok(WriteOutcome::Duplicate) => {
@@ -472,9 +509,7 @@ fn write(store: &Store, mut files: Files) {
             }
             Err(error) => {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-                let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-                WRITING.store(false, Release);
-                queue.clear();
+                stop_writing(store);
                 return;
             }
         }
@@ -651,23 +686,70 @@ impl Drop for Kept {
     }
 }
 
+/// Non-overlapping worker times inside the store. A slow hit may be
+/// waiting on the index, growing scratch, reading, or checking the CRC.
+/// Record only lengths and the scheduler sequence, never a path or key.
+struct Lookup {
+    last: Instant,
+    bytes: u64,
+    ns: [u64; 4],
+}
+
+impl Lookup {
+    fn new() -> Self {
+        Self { last: Instant::now(), bytes: 0, ns: [0; 4] }
+    }
+
+    fn mark(&mut self, phase: usize) {
+        let now = Instant::now();
+        self.ns[phase] = now.duration_since(self.last).as_nanos() as u64;
+        self.last = now;
+    }
+
+    fn sample(&self, seq: u64, deep: bool) -> Option<[u64; 6]> {
+        let threshold = if deep { 500_000 } else { 4_000_000 };
+        if self.ns.iter().sum::<u64>() < threshold {
+            return None;
+        }
+        let [index, prepare, read, verify] = self.ns.map(|n| n / 1_000);
+        Some([seq, self.bytes, index, prepare, read, verify])
+    }
+}
+
 impl Wanted<'_> {
     /// The stored result, checked, if there is one.
-    pub(crate) fn get(&self) -> Option<Stored> {
+    pub(crate) fn get(&self, seq: u64) -> Option<Stored> {
         if STATE.load(Acquire) != READY {
             UNREADY.fetch_add(1, Relaxed);
             return None;
         }
         let store = STORE.get()?;
-        self.get_from(store)
+        let mut probe = (incident::enabled() && !incident::baseline_022()).then(Lookup::new);
+        let stored = self.lookup(store, probe.as_mut());
+        if let Some(probe) = probe
+            && let Some(data) = probe.sample(seq, incident::deep())
+        {
+            let kind = if stored.is_some() { "storage_lookup" } else { "storage_lookup_miss" };
+            incident::emit(kind, 0, 255, data);
+        }
+        stored
     }
 
+    #[cfg(test)]
     fn get_from(&self, store: &Store) -> Option<Stored> {
-        let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
+        self.lookup(store, None)
+    }
+
+    fn lookup(&self, store: &Store, mut probe: Option<&mut Lookup>) -> Option<Stored> {
+        let loc = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied();
+        if let Some(p) = probe.as_deref_mut() {
+            p.mark(0);
+        }
+        let Some(loc) = loc else {
             MISSES.fetch_add(1, Relaxed);
             return None;
         };
-        match self.read(store, loc) {
+        match self.read(store, loc, probe) {
             Ok(stored) => {
                 HITS.fetch_add(1, Relaxed);
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
@@ -690,19 +772,29 @@ impl Wanted<'_> {
 
     /// Reads and checks the record at `loc`, through this thread's own
     /// handle on the data file and reusable scratch buffer.
-    fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
+    fn read(&self, store: &Store, loc: Loc, mut probe: Option<&mut Lookup>) -> Result<Stored, Unread> {
         let need = loc.record_len() as usize;
         let (mut record, read) = READER.with(|cell| {
             let mut reader = cell.borrow_mut();
             let mut record = std::mem::take(&mut reader.scratch);
             let Some(file) = reader.file_for(&store.data) else {
                 reader.return_scratch(record);
+                if let Some(p) = probe.as_deref_mut() {
+                    p.mark(1);
+                }
                 return (Vec::new(), None);
             };
             if record.len() < need {
                 record.resize(need, 0);
             }
+            if let Some(p) = probe.as_deref_mut() {
+                p.bytes = need as u64;
+                p.mark(1);
+            }
             let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
+            if let Some(p) = probe.as_deref_mut() {
+                p.mark(2);
+            }
             (record, Some(ok))
         });
         let Some(read) = read else {
@@ -716,6 +808,9 @@ impl Wanted<'_> {
             && slice[8..RECORD_HEAD] == self.key.0
             && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
             && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
+        if let Some(p) = probe {
+            p.mark(3);
+        }
         if ok {
             Ok(Stored { record, start, end: need })
         } else {
@@ -895,6 +990,30 @@ mod tests {
     }
 
     #[test]
+    fn disk_room_limits_writes_to_sampled_space_above_the_reserve() {
+        let mut left = 0;
+        assert!(!disk_room(&mut left, 1, || 0));
+        assert!(!disk_room(&mut left, 1, || DISK_RESERVE));
+        assert!(disk_room(&mut left, 12, || DISK_RESERVE + 16));
+        assert!(disk_room(&mut left, 4, || panic!("still within sample")));
+        assert!(!disk_room(&mut left, 1, || DISK_RESERVE - 1));
+        assert!(disk_room(&mut left, DISK_SAMPLE, || DISK_RESERVE + DISK_SAMPLE));
+        assert_eq!(left, 0);
+        assert!(!disk_room(&mut left, DISK_SAMPLE + 1, || DISK_RESERVE + DISK_SAMPLE));
+        assert!(disk_room(&mut left, DISK_SAMPLE + 1, || DISK_RESERVE + DISK_SAMPLE + 1));
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn unknown_disk_space_refuses_growth_on_first_probe_and_refresh() {
+        let mut left = 0;
+        assert!(!disk_room(&mut left, 1, || u64::MAX));
+        assert!(disk_room(&mut left, 1, || DISK_RESERVE + 2));
+        assert!(!disk_room(&mut left, 2, || u64::MAX));
+        assert_eq!(left, 0);
+    }
+
+    #[test]
     fn cap_parsing_saturates_without_overflow() {
         assert_eq!(parse_cap_bytes(None), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("0")), 0);
@@ -953,6 +1072,19 @@ mod tests {
     }
 
     #[test]
+    fn storage_lookup_threshold_and_phase_fields_preserve_the_storage_sequence() {
+        let mut probe = Lookup::new();
+        probe.bytes = 131_172;
+        probe.ns = [80_000, 20_000, 300_000, 99_999];
+        assert_eq!(probe.sample(42, true), None);
+        probe.ns[3] += 1;
+        assert_eq!(probe.sample(42, true), Some([42, 131_172, 80, 20, 300, 100]));
+        assert_eq!(probe.sample(42, false), None);
+        probe.ns[2] += 3_500_000;
+        assert_eq!(probe.sample(42, false), Some([42, 131_172, 80, 20, 3800, 100]));
+    }
+
+    #[test]
     fn reader_scratch_buffer_reused_and_outlier_not_retained() {
         let dir = TempDir::new("scratch");
         let store = Store::new(&dir.0, 64 << 20);
@@ -977,7 +1109,9 @@ mod tests {
             s.record.as_ptr() as usize
         };
         let second_ptr = {
-            let s = w_normal.get_from(&store).expect("second read");
+            let mut probe = Lookup::new();
+            let s = w_normal.lookup(&store, Some(&mut probe)).expect("second read");
+            assert_eq!(probe.bytes as usize, s.start + normal.len());
             assert_eq!(s.bytes(), normal.as_slice());
             s.record.as_ptr() as usize
         };
@@ -1013,7 +1147,9 @@ mod tests {
             len: payload.len() as u32,
             crc: zlib_rs::crc32::crc32(0, &payload),
         };
-        assert!(matches!(wanted.read(&store, dummy_loc), Err(Unread::NoReader)));
+        let mut probe = Lookup::new();
+        assert!(matches!(wanted.read(&store, dummy_loc, Some(&mut probe)), Err(Unread::NoReader)));
+        assert_eq!(probe.bytes, 0);
 
         // Once the store is created, the same thread immediately succeeds.
         let mut files = load(&store, &dir.0).expect("load store");
@@ -1045,7 +1181,9 @@ mod tests {
 
         let w_a = Wanted { key: e_a.key, file: &file };
         let w_b = Wanted { key: e_b.key, file: &file };
-        assert!(w_a.get_from(&store).is_none());
+        let mut probe = Lookup::new();
+        assert!(w_a.lookup(&store, Some(&mut probe)).is_none());
+        assert!(probe.bytes > 0);
         assert!(!store.index.read().unwrap().contains_key(&e_a.key));
         assert_eq!(w_b.get_from(&store).expect("b intact").bytes(), b.as_slice());
     }

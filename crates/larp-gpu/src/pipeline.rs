@@ -121,14 +121,14 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
     pub(crate) used: Vec<larp_shader::UsedResource>,
-    /// Whether the shader's code can store to buffer memory ([`stores`]);
+    /// Whether the shader's code can store to buffer memory ([`Writes`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
-    /// Whether it can store through raw addresses ([`stores_by_address`]);
+    /// Whether it can store through raw addresses ([`Writes`]);
     /// true when its code is not known.
     pub(crate) stores_by_address: bool,
     /// Whether it can store to textures through unordered access
-    /// ([`stores_images`]); true when its code is not known.
+    /// ([`Writes`]); true when its code is not known.
     pub(crate) stores_images: bool,
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
@@ -187,6 +187,7 @@ impl Shader {
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
                 if let Ok(t) = &done {
+                    make::note_shader_ready(false);
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings
@@ -281,6 +282,7 @@ impl Shader {
                 drop(zone);
                 match done {
                     Ok(t) => {
+                        make::note_shader_ready(true);
                         let first = depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
@@ -418,9 +420,8 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let Writes { buffers: stores, address: stores_by_address, images: stores_images } =
+        Writes::of(programs.iter().map(|p| p.code.as_slice()));
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -463,6 +464,61 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Write hazards for all native programs in a container. Even on a DXIL cache
+/// hit these flags are needed for upload and copy-back decisions. Decode each
+/// program once, preserving the distinct texture and raw-address policies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Writes {
+    buffers: bool,
+    address: bool,
+    images: bool,
+}
+
+impl Writes {
+    const UNKNOWN: Self = Self { buffers: true, address: true, images: true };
+
+    fn of<'a>(codes: impl Iterator<Item = &'a [u8]>) -> Self {
+        let mut writes = Self::default();
+        let mut seen = false;
+        for bytes in codes {
+            seen = true;
+            let Ok(code) = larp_shader::gfx10::decode(bytes) else {
+                return Self::UNKNOWN;
+            };
+            for instruction in &code {
+                writes.note(instruction);
+            }
+            if writes == Self::UNKNOWN {
+                break;
+            }
+        }
+        if seen { writes } else { Self::UNKNOWN }
+    }
+
+    fn note(&mut self, i: &larp_shader::gfx10::Instruction) {
+        use larp_shader::gfx10::Encoding::*;
+        let writes_memory = |n: &str| n.contains("store") || n.contains("atomic");
+        match i.encoding {
+            Mimg => self.images |= i.name().is_none_or(writes_memory),
+            Mubuf | Mtbuf | Smem | Flat | Global | Sop1 => {
+                // An indirect jump may reach unanalysed buffer stores. Scratch
+                // is private to the program and cannot invalidate a host copy.
+                let store = i.name().is_none_or(|n| {
+                    if i.encoding == Sop1 {
+                        matches!(n, "s_setpc_b64" | "s_swappc_b64")
+                    } else {
+                        writes_memory(n) && !n.contains("scratch")
+                    }
+                });
+                self.buffers |= store;
+                self.address |= store && !matches!(i.encoding, Mubuf | Mtbuf);
+            }
+            _ => {}
+        }
+    }
+}
+
+// Keep the three independent scans as the test oracle for the fused scan.
 /// Whether a console program can store to buffer memory: it has a buffer,
 /// typed-buffer, scalar-memory, flat or global store or atomic, or code
 /// that is not all known (an instruction of those kinds outside our table,
@@ -470,6 +526,7 @@ pub(crate) fn is_builder(this: This) -> bool {
 /// (image instructions) and to the program's own scratch memory do not
 /// count: neither reaches a buffer's host copy. After upstream #413,
 /// which leaves scalar-memory stores out and counts image stores.
+#[cfg(test)]
 fn stores(program: &larp_shader::NativeProgram) -> bool {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -494,6 +551,7 @@ fn stores(program: &larp_shader::NativeProgram) -> bool {
 /// Whether a console program can store to a texture through unordered
 /// access: an image store or atomic, or code that does not decode. With
 /// [`stores`] these are all of a program's unordered-access writes.
+#[cfg(test)]
 fn stores_images(program: &larp_shader::NativeProgram) -> bool {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -509,6 +567,7 @@ fn stores_images(program: &larp_shader::NativeProgram) -> bool {
 /// or atomic, or code that is not all known. A program that reads by
 /// address and stores only through its views writes no copy of title
 /// memory by address.
+#[cfg(test)]
 fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -1086,6 +1145,94 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+    use larp_shader::gfx10::{Encoding::*, Instruction};
+
+    #[test]
+    fn write_domains_keep_unknown_ops_and_indirect_branches_conservative() {
+        let classify = |encoding, opcode| {
+            let mut writes = Writes::default();
+            writes.note(&Instruction { offset: 0, encoding, opcode, words: Vec::new() });
+            (writes.buffers, writes.address, writes.images)
+        };
+        for pair in [(Mubuf, 0x1c), (Mtbuf, 4), (Mubuf, u16::MAX)] {
+            assert_eq!(classify(pair.0, pair.1), (true, false, false));
+        }
+        for pair in [(Smem, 0x10), (Sop1, 0x20), (Sop1, 0x21), (Flat, u16::MAX), (Global, u16::MAX)] {
+            assert_eq!(classify(pair.0, pair.1), (true, true, false));
+        }
+        for op in [8, 9, 0x11, u16::MAX] {
+            assert_eq!(classify(Mimg, op), (false, false, true));
+        }
+        for pair in [(Smem, 0x15), (Mimg, 0), (Mubuf, 0), (Scratch, u16::MAX)] {
+            assert_eq!(classify(pair.0, pair.1), (false, false, false));
+        }
+    }
+
+    #[test]
+    fn missing_or_broken_native_code_never_skips_a_write_hazard() {
+        let end = 0xbf81_0000u32.to_le_bytes();
+        assert_eq!(Writes::of(std::iter::empty()), Writes::UNKNOWN);
+        assert_eq!(Writes::of([&end[..]].into_iter()), Writes::default());
+        assert_eq!(Writes::of([&end[..], &[1]].into_iter()), Writes::UNKNOWN);
+    }
+
+    /// Release microbenchmark. LARP_PIPELINE_CACHE_DIR must name a complete
+    /// existing catalog. Only classification is timed, excluding IO, parsing,
+    /// translation, D3D12 calls and shader cache access.
+    #[test]
+    #[ignore = "reads a local pipeline catalog, run alone with --release --nocapture"]
+    fn catalog_store_scan() {
+        use larp_shader::{Container, FourCC, NativeProgram};
+        use std::time::Instant;
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_PIPELINE_CACHE_DIR").unwrap());
+        let bytes = std::fs::read(dir.join("created-shaders.bin")).unwrap();
+        let (mut index, whole) = created::ListedShaders::new(&bytes);
+        assert_eq!(whole, bytes.len() as u64);
+        let recipes = std::fs::read(dir.join("created-pipelines.bin")).unwrap();
+        let mut unique = std::collections::HashSet::new();
+        let mut corpus = Vec::new();
+        let end = created::visit_listed(&recipes, |recipe| {
+            for &(stage, key) in recipe.shaders() {
+                if unique.insert(key) {
+                    let shader = index.resolve(stage, key).unwrap();
+                    let c = Container::parse(&shader.container).unwrap();
+                    let programs = c.part(FourCC::DXIL)
+                        .map(|part| larp_shader::native_programs(part.data).unwrap())
+                        .unwrap_or_default();
+                    corpus.push(programs);
+                }
+            }
+        });
+        assert_eq!(end, recipes.len() as u64);
+        assert_eq!(corpus.len(), index.hashes().len());
+        assert!(!corpus.is_empty());
+        let scan = |classify: fn(&[NativeProgram]) -> Writes| {
+            let start = Instant::now();
+            let flags: Vec<_> = corpus.iter().map(|p| classify(p)).collect();
+            (start.elapsed(), flags)
+        };
+        let old = |p: &[NativeProgram]| Writes {
+            buffers: p.is_empty() || p.iter().any(stores),
+            address: p.is_empty() || p.iter().any(stores_by_address),
+            images: p.is_empty() || p.iter().any(stores_images),
+        };
+        let fused = |p: &[NativeProgram]| Writes::of(p.iter().map(|p| p.code.as_slice()));
+        for pair in 0..=4 {
+            let ((a, expected), (b, actual)) = if pair % 2 == 0 {
+                (scan(old), scan(fused))
+            } else {
+                let new = scan(fused);
+                (scan(old), new)
+            };
+            assert_eq!(expected.iter().zip(&actual).position(|(a, b)| a != b), None);
+            eprintln!("pair={pair} unique={} legacy={a:?} fused={b:?}", corpus.len());
+        }
+    }
 }
 
 #[cfg(test)]

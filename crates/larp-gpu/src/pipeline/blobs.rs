@@ -21,10 +21,9 @@
 //!   whose hash does not match is counted as damaged and taken as absent.
 //! - Entries are written once, by one writer thread below normal priority
 //!   fed by a channel, to a temporary name and renamed when complete: a
-//!   file under an entry's name is always whole. The one lock shared with
-//!   creation is the map of blobs still queued, held for a lookup, an
-//!   insert or a removal and never over a disk call. What the queue holds
-//!   when the process is killed is lost and compiled again by the next run.
+//!   file under an entry's name is always whole. The pending map and the
+//!   optional small-blob index are never locked over a disk call. Queued
+//!   entries lost when the process is killed are compiled by the next run.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
 //!   build (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
 //!   also for a blob it finds damaged) or of another description
@@ -52,6 +51,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
+mod small;
 #[cfg(test)]
 #[path = "blobs/tests.rs"]
 mod tests;
@@ -100,6 +100,9 @@ struct Store {
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
+    /// Optional, disposable copy of tiny entries in this same Windows scope.
+    /// When both locks are needed, always take pending first.
+    small: small::Pool,
     /// What `pending` retains for this process, with no `entries`
     /// ([`retain`]): untouched while there is a writer. Always locked after
     /// `pending`.
@@ -176,7 +179,14 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, rebuild: false, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self {
+            entries,
+            rebuild: false,
+            pending: Arc::default(),
+            small: small::Pool::default(),
+            retained: Mutex::default(),
+            retained_cap,
+        }
     }
 
     fn on_disk(&self, name: &str) -> bool {
@@ -187,13 +197,16 @@ impl Store {
             return true;
         }
         self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+            let meta = std::fs::metadata(path_of(dir, name)).ok();
+            self.small.observe(name, meta.as_ref());
+            meta.is_some_and(|m| m.is_file() && m.len() > HEADER as u64)
         })
     }
 }
 
+static STORE: OnceLock<Store> = OnceLock::new();
+
 fn store() -> Option<&'static Store> {
-    static STORE: OnceLock<Store> = OnceLock::new();
     let dir = DIR.get()?;
     if !blobs_on() {
         return None;
@@ -217,6 +230,22 @@ fn store() -> Option<&'static Store> {
         }
         store
     }))
+}
+
+/// Called once on the background catalog reader, before queuing its recipes.
+pub(super) fn load_small_blobs() {
+    if let Some(s) = store()
+        && !s.rebuild
+        && let Some(dir) = &s.entries
+    {
+        s.small.load(dir);
+    }
+}
+
+pub(super) fn trim_small_blobs(critical: bool) {
+    if let Some(s) = STORE.get() {
+        s.small.trim(critical);
+    }
 }
 
 /// Whether compiled pipelines are kept on disk and loaded from there
@@ -495,7 +524,7 @@ pub(crate) fn on_disk(name: &str) -> bool {
 
 /// Check the payload's length and hash as for a real driver load. No writes.
 pub(super) fn verified(name: &str) -> bool {
-    store().is_some_and(|store| matches!(read(store, name), Found::Blob(_)))
+    store().is_some_and(|store| matches!(read(store, name, false), Found::Blob(_)))
 }
 
 pub(super) fn persistence_failures() -> u64 {
@@ -561,25 +590,40 @@ enum Found {
     Damaged,
 }
 
+fn valid_entry(bytes: &[u8]) -> bool {
+    bytes.len() > HEADER
+        && &bytes[..8] == TAG
+        && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
+        && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16]
+}
+
 /// The entry named `name`: still in the writer's queue, or on disk.
-fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
-        return Found::Blob(blob.clone());
-    }
+fn read(store: &Store, name: &str, allow_pack: bool) -> Found {
+    let packed = {
+        let pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(blob) = pending.get(name) {
+            return Found::Blob(blob.clone());
+        }
+        if allow_pack { store.small.get(name) } else { None }
+    };
     let Some(dir) = &store.entries else { return Found::Absent };
+    if let Some(entry) = packed
+        && let Some(blob) = entry.checked(dir, name)
+    {
+        PACK_HITS.fetch_add(1, Relaxed);
+        if IN_PLAY_NOW.get() {
+            PACK_HITS_IN_PLAY.fetch_add(1, Relaxed);
+        }
+        return Found::Blob(blob);
+    }
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
     let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => {
-            let whole = bytes.len() > HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
-                && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
-        }
+        Ok(bytes) if valid_entry(&bytes) => Found::Blob(Arc::from(&bytes[HEADER..])),
+        Ok(_) => Found::Damaged,
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -689,6 +733,8 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// and nothing asked for them: counted by `super::make` once released, so one
 /// a draw asked for meanwhile, and that is made after all, is not counted.
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
+pub(super) static PACK_HITS: AtomicU64 = AtomicU64::new(0);
+pub(super) static PACK_HITS_IN_PLAY: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
@@ -715,7 +761,7 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let found = store.filter(|s| !s.rebuild).map_or(Found::Absent, |store| read(store, name));
+    let found = store.filter(|s| !s.rebuild).map_or(Found::Absent, |store| read(store, name, true));
     super::make::latency::lookup(began.elapsed());
     let (found, replace) = match found {
         Found::Blob(blob) => {
@@ -837,6 +883,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
+    store.small.observe(name, None);
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {

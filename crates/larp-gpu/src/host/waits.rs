@@ -16,6 +16,7 @@ pub(crate) use hitches::{enter_present, presented};
 pub(super) struct Counter {
     group: &'static str,
     stage: &'static str,
+    event: &'static str,
     samples: AtomicU64,
     // Monotonic totals also feed the per-present trace. Only the report
     // producer advances the window baseline, even across deferred reports.
@@ -25,9 +26,9 @@ pub(super) struct Counter {
 }
 
 impl Counter {
-    const fn new(group: &'static str, stage: &'static str) -> Self {
+    const fn new(group: &'static str, stage: &'static str, event: &'static str) -> Self {
         Self {
-            group, stage,
+            group, stage, event,
             samples: AtomicU64::new(0),
             ns: AtomicU64::new(0),
             baseline: AtomicU64::new(0),
@@ -37,6 +38,10 @@ impl Counter {
 
     fn record(&self, frame: u64, elapsed: Duration) {
         let us = elapsed.as_micros().min(u32::MAX as u128) as u64;
+        if us >= 250 && !matches!(self.group, "CapacityDetail" | "Relay" | "Present")
+            && !matches!(self.stage, "capacity" | "synchronous_fence") {
+            crate::incident::stage(self.event, elapsed);
+        }
         self.samples.fetch_add(1, Relaxed);
         self.ns.fetch_add(elapsed.as_nanos() as u64, Relaxed);
         self.peak.fetch_max((us << 32) | (frame & u32::MAX as u64), Relaxed);
@@ -65,7 +70,7 @@ impl Counter {
 
 macro_rules! counters {
     ($($counter:ident: $group:literal, $stage:literal;)*) => {
-        $(pub(super) static $counter: Counter = Counter::new($group, $stage);)*
+        $(pub(super) static $counter: Counter = Counter::new($group, $stage, concat!($group, ".", $stage));)*
         const ALL: &[&Counter] = &[$(&$counter),*];
     }
 }
@@ -77,6 +82,8 @@ counters! {
     READ: "Settle", "read";
     RUN: "Settle", "run";
     MOST: "Settle", "capacity";
+    DEPTH: "CapacityDetail", "lists_in_flight";
+    RESULTS: "CapacityDetail", "comparison_results";
     FENCE: "Settle", "fence";
     GRAPHICS: "Relay", "graphics_fence";
     COMPUTE: "Relay", "compute_fence";
@@ -154,6 +161,14 @@ pub(crate) fn xess_present(frame: u64, us: u64, confirmed: bool) {
     }
 }
 
+fn capacity_detail(why: usize) -> Option<&'static Counter> {
+    match why {
+        super::WHY_MOST => Some(&DEPTH),
+        super::WHY_RESULTS => Some(&RESULTS),
+        _ => None,
+    }
+}
+
 pub(super) fn settle(why: usize, elapsed: Duration) {
     let counter = match why {
         super::WHY_SYNC => &SYNC,
@@ -161,15 +176,19 @@ pub(super) fn settle(why: usize, elapsed: Duration) {
         super::WHY_STALE => &STALE,
         super::WHY_READ => &READ,
         super::WHY_RUN => &RUN,
-        super::WHY_MOST => &MOST,
+        super::WHY_MOST | super::WHY_RESULTS => &MOST,
         super::WHY_FENCE => &FENCE,
         _ => return,
     };
     counter.elapsed(elapsed);
     if crate::cardzones::stage_times() {
+        let detail = capacity_detail(why);
+        if let Some(c) = detail {
+            c.record(crate::frame::current(), elapsed);
+        }
         hitches::local(|t| {
             t.settle += elapsed;
-            if why == super::WHY_MOST {
+            if detail.is_some() {
                 t.capacity += elapsed;
             }
         });
@@ -224,6 +243,7 @@ pub(crate) struct Snapshot {
     samples: [Sample; ALL.len()],
     transfers: super::transfers::Snapshot,
     rt: [u64; 3],
+    rt_recorded: crate::rt::Window,
     heaps: [u64; 2],
     trace: hitches::Trace,
 }
@@ -233,6 +253,7 @@ pub(crate) fn take() -> Snapshot {
         samples: std::array::from_fn(|i| ALL[i].take()),
         transfers: super::transfers::take(),
         rt: crate::rt::take_batch_stats(),
+        rt_recorded: crate::rt::Window::take(),
         heaps: pressure::take(),
         trace: hitches::take(),
     }
@@ -246,6 +267,7 @@ impl Snapshot {
             tracing::info!(window, pc_heap_bytes, compact_heaps, "Host system heap creations");
         }
         self.transfers.report(window, frames);
+        self.rt_recorded.report(window);
         let [batches, descriptions, unordered] = self.rt;
         if batches != 0 || descriptions != 0 || unordered != 0 {
             tracing::info!(window, batches, descriptions, unordered, "RT batch timings context");
@@ -271,7 +293,7 @@ mod tests {
 
     #[test]
     fn peak_keeps_its_frame_and_resets_with_the_window() {
-        let counter = Counter::new("Submit", "test");
+        let counter = Counter::new("Submit", "test", "Submit.test");
         counter.record(123, Duration::from_micros(1_467_100));
         counter.record(456, Duration::from_micros(15));
         let sample = counter.take();
@@ -285,8 +307,22 @@ mod tests {
     }
 
     #[test]
+    fn distinct_origins_survive_in_incident_rows() {
+        for (i, counter) in ALL.iter().enumerate() {
+            assert!(ALL[..i].iter().all(|other| other.event != counter.event));
+        }
+    }
+
+    #[test]
+    fn capacity_detail_preserves_two_distinct_causes() {
+        assert!(std::ptr::eq(capacity_detail(super::super::WHY_MOST).unwrap(), &DEPTH));
+        assert!(std::ptr::eq(capacity_detail(super::super::WHY_RESULTS).unwrap(), &RESULTS));
+        assert!(capacity_detail(super::super::WHY_SYNC).is_none());
+    }
+
+    #[test]
     fn stage_excludes_only_its_own_settles() {
-        let stage = Counter::new("Prepare", "test");
+        let stage = Counter::new("Prepare", "test", "Prepare.test");
         let start = Instant::now();
         let mut prep = Preparation { start, excluded: Duration::ZERO, frame: 17, enabled: true };
         prep.finish(&stage, Duration::from_millis(3), start + Duration::from_millis(5));

@@ -1092,6 +1092,22 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// A texture transition is emitted immediately as an enhanced barrier.
+/// Legacy UAV/alias barriers on either side must remain on that side.
+fn barrier_runs(barriers: &[Barrier]) -> impl Iterator<Item = &[Barrier]> {
+    barriers.chunk_by(|a, b| a.kind != 0 && b.kind != 0)
+}
+
+#[test]
+fn mixed_mip_barriers_preserve_alias_uav_and_split_order() {
+    let transition = Barrier { kind: 0, ..UAV_BARRIER };
+    let alias = Barrier { kind: 1, ..UAV_BARRIER };
+    let barriers = [alias, UAV_BARRIER, Barrier { flags: 1, ..transition }, alias,
+        Barrier { flags: 2, ..transition }, transition, UAV_BARRIER];
+    let runs: Vec<_> = barrier_runs(&barriers).map(|r| (r[0].kind, r[0].flags, r.len())).collect();
+    assert_eq!(runs, [(1, 0, 2), (0, 1, 1), (1, 0, 1), (0, 2, 1), (0, 0, 1), (2, 0, 1)]);
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -1100,37 +1116,40 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-        }
-        if !host.is_empty() {
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::other_barrier(list);
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+        if crate::incident::enabled() { crate::incident::barrier(list.id(), false, count); }
+        let mut host = Vec::new();
+        for run in barrier_runs(barriers) {
+            host.clear();
+            host.extend(run.iter().filter_map(|b| host_barrier(list, b)));
+            record_legacy_run(list, run, &mut host);
         }
     }
     0
+}
+
+fn record_legacy_run(list: &crate::host::HostList, barriers: &[Barrier], host: &mut Vec<Barrier>) {
+    // Buffers have host copies, not resources the barrier can name:
+    // a barrier on one waits for every shader write before it.
+    if barriers.iter().any(|b| {
+        b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+    }) {
+        host.push(UAV_BARRIER);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+    }
+    if !host.is_empty() {
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::other_barrier(list);
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+        // SAFETY: the same layout; borrowed resource pointers, never
+        // released through this slice.
+        let host = unsafe {
+            std::slice::from_raw_parts(host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), host.len())
+        };
+        // SAFETY: an open list and live resources.
+        unsafe { list.list.ResourceBarrier(host) };
+    }
 }
 
 /// A command of the title's about to be recorded into the list uses
@@ -1438,7 +1457,25 @@ extern "system" fn copy_texture_region(
         uses(list, src.resource, COPY_SOURCE);
         from.resource = texture.as_raw().cast_const().cast();
     }
-    uses(list, dst.resource, COPY_DEST);
+    // The source use put a loaded texture back in its combined read
+    // state. Leave every mip there except the destination of this copy.
+    // Enhanced title textures keep the title's own barriers.
+    let pair = if src.kind == 0 && dst.kind == 0 && from.resource.cast_mut().cast() == to.as_raw() {
+        crate::resource::host_copy(dst.resource).and_then(|copy| {
+            let src_mip = src.footprint.offset as u32;
+            let dst_mip = dst.footprint.offset as u32;
+            let pair = crate::host::mip_copy_pair(&copy, src_mip, dst_mip)?;
+            list.note_texture_use(dst.resource, &copy, COPY_DEST, COPY_DEST);
+            tracing::trace!(target: "larp_gpu::barriers", list = list.id(), texture = ?to.as_raw(),
+                src_mip, dst_mip, "loaded copy: destination read -> COPY_DEST -> read");
+            Some(pair)
+        })
+    } else {
+        None
+    };
+    if pair.is_none() {
+        uses(list, dst.resource, COPY_DEST);
+    }
     crate::texture::host_written(dst.resource);
     let mut to_location = dst;
     to_location.resource = to.as_raw().cast_const().cast();
@@ -1469,6 +1506,9 @@ extern "system" fn copy_texture_region(
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
+        if let Some([before, _]) = &pair {
+            list.list.ResourceBarrier(std::slice::from_ref(before));
+        }
         list.list.CopyTextureRegion(
             (&raw const to_location).cast(),
             x,
@@ -1476,7 +1516,10 @@ extern "system" fn copy_texture_region(
             z,
             (&raw const from).cast(),
             host_box,
-        )
+        );
+        if let Some([_, after]) = &pair {
+            list.list.ResourceBarrier(std::slice::from_ref(after));
+        }
     };
 }
 
@@ -2622,6 +2665,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
+        if crate::incident::enabled() { crate::incident::barrier(list.id(), true, count); }
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {

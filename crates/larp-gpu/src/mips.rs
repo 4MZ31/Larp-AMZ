@@ -535,7 +535,7 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
-fn queue(ops: impl IntoIterator<Item = Op>) {
+pub(super) fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
@@ -1358,6 +1358,12 @@ fn detile(
             d.misplaced = true;
             continue;
         };
+        // A shifted console image can retain its original volume depth.
+        // Never detile more z slices than the target footprint contains.
+        if three_d && layout.mips[(level - shift) as usize].depth != f.Footprint.Depth {
+            d.misplaced = true;
+            continue;
+        }
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
@@ -1541,10 +1547,14 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
+    if !whole {
+        tracing::error!(handle, missing, "mips: incomplete change, keeping previous level set");
+        return;
+    }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
-        Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
+        Some(name) => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
         _ => None,
     };
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
@@ -1698,7 +1708,7 @@ impl Store {
         if s.users > 0 {
             return;
         }
-        let Some(bytes) = s.hosted.bytes() else {
+        let Some(bytes) = s.hosted.bytes().filter(|_| !s.hosted.unmade()) else {
             self.by_name.remove(&name);
             return;
         };
@@ -1926,6 +1936,8 @@ struct Loading {
     /// The layer's resource objects at the handle that live
     /// (`crate::resource` `at_handle`).
     objects: u32,
+    /// All objects of this handle name the same legacy state and queue key.
+    object_texture: Option<Arc<crate::resource::HostTexture>>,
     /// Original bytes, including tile padding that no GPU readback can supply.
     /// Discarded when a resource object can start changing the texture.
     row_prefix: Option<Arc<[u8]>>,
@@ -2001,7 +2013,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading {
+            field: false, told: false, objects: 0, object_texture: None, row_prefix, unsent: None, sent: false,
+        })),
     };
     let mut ops = Vec::new();
     match (&shape, &hosted) {
@@ -2020,14 +2034,20 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                     )
                 });
             }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
-                && let Some(loading) = record.loaded.as_mut()
-            {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+            if missing == 0 && let Some(upload) = d.upload {
+                if let Op::Upload { buffer, copies, .. } = &upload
+                    && let Some(loading) = record.loaded.as_mut()
+                {
+                    loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                }
+                ops.push(upload);
+                ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
+                record.shown = Some((0, shape.clone(), hosted.clone()));
+            } else {
+                // No object should be created for an uninitialized texture.
+                // Leave the normal refused-placement path available.
+                tracing::error!(missing, "mips: incomplete loaded texture, refusing placement");
             }
-            ops.extend(d.upload);
-            ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
-            record.shown = Some((0, shape.clone(), hosted.clone()));
         }
         _ => premise(PLACE, || {
             format!(
@@ -2094,9 +2114,8 @@ pub fn field_names(handle: u64, names: bool) {
 pub(crate) enum AtHandle {
     /// A mip handle, or one not known: success with no object, as before.
     Mip,
-    /// A loaded handle: an object whose texture is this one, in this
-    /// resting state (a host resource state).
-    Loaded(ID3D12Resource, u32),
+    /// A loaded handle, shared across every object that names it.
+    Loaded(Arc<crate::resource::HostTexture>),
     /// Refused (said).
     Refused,
 }
@@ -2160,6 +2179,10 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         };
         if let Some(l) = r.loaded.as_mut() {
             l.objects += 1;
+            if let Some(copy) = &l.object_texture {
+                add(OBJECTS_MADE, 1);
+                return Err(AtHandle::Loaded(copy.clone()));
+            }
         }
         Ok(hosted)
     });
@@ -2173,15 +2196,14 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         Some(texture) => {
             // The reference acquired above pins the record. Invalidate before
             // publishing the object, even if it starts in a read-only layout.
-            with_mips(|m| {
-                if let Ok(r) = record(m, handle)
-                    && let Some(l) = r.loaded.as_mut()
-                {
-                    l.row_prefix = None;
-                }
+            let copy = Arc::new(crate::resource::HostTexture::at_handle(texture.clone(), hosted.rest().0 as u32));
+            let shared = with_mips(|m| {
+                let l = record(m, handle).ok().and_then(|r| r.loaded.as_mut()).expect("pinned loaded handle");
+                l.row_prefix = None;
+                l.object_texture.get_or_insert(copy).clone()
             });
             add(OBJECTS_MADE, 1);
-            AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
+            AtHandle::Loaded(shared)
         }
         None => {
             premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: refused"));

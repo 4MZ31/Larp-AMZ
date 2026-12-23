@@ -238,6 +238,21 @@ fn series_commands_preserve_paths_budgets_and_bootstrap_isolation() {
             assert_eq!(vars["LARP_FG_HUDLESS"], "0");
             assert_eq!(vars["LARP_MIPS_PRECREATE"], "0");
             assert_eq!(vars["LARP_DISPLAY_MONITOR"], "2");
+            assert_eq!(vars["LARP_GPU_STAGE_TIMES"], "1");
+            let mut reduced = values.clone();
+            reduced.insert("gpu_timings".into(), "pacing".into());
+            let light = run(dir, &game, series_s, &reduced, false).unwrap();
+            assert_eq!(argv(&light), args);
+            let mut expected = vars;
+            expected.insert("LARP_GPU_STAGE_TIMES".into(), "pacing".into());
+            for key in ["LARP_GPU_PASS_TIMES", "LARP_GPU_LIGHTING_TIMES", "LARP_LOG_PSO"] {
+                assert!(expected.remove(key).is_some());
+            }
+            assert_eq!(env(&light), expected);
+            reduced.insert("gpu_timings".into(), "off".into());
+            expected.remove("LARP_GPU_STAGE_TIMES");
+            expected.remove("LARP_GPU_REPORT_PATH");
+            assert_eq!(env(&run(dir, &game, series_s, &reduced, false).unwrap()), expected);
         }
     });
 }

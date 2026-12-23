@@ -10,6 +10,7 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
+pub(crate) mod drain;
 pub(crate) mod host;
 #[cfg(test)]
 mod read_tests;
@@ -76,6 +77,11 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
+    /// An optional observer must not initialize a host heap or drain pending writes.
+    pub(crate) fn staged_region_ready(&self) -> bool {
+        self.host.get().and_then(Option::as_ref).is_some_and(|h| stage::region_in(&h.heap))
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -183,6 +189,10 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
+    mirror_with(handle, by, None);
+}
+
+fn mirror_with(handle: u64, by: host::By, batch: Option<&mut drain::Batch>) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
@@ -191,7 +201,7 @@ fn mirror(handle: u64, by: host::By) {
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror_by(index, handle, by);
+            host.make_from(index, handle, by, false, batch);
         }
         return;
     }
@@ -201,7 +211,7 @@ fn mirror(handle: u64, by: host::By) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror_by(index, handle, by);
+                host.make_from(index, handle, by, false, batch);
             }
         }
     }
@@ -1508,7 +1518,45 @@ pub(crate) struct Record {
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
+    decode_staged(read_record::<8>(handle))
+}
+
+/// Optional observations use the same stripe ordering as read_record, but
+/// skip a busy or changing record instead of waiting for a writer.
+fn observe_words(stripe: &std::sync::atomic::AtomicU64, read: impl FnOnce() -> [u32; 8]) -> Option<Record> {
+    use std::sync::atomic::{Ordering, fence};
+    let before = stripe.load(Ordering::Acquire);
+    if !before.is_multiple_of(STRIPE_DONE) {
+        return None;
+    }
+    let words = read();
+    fence(Ordering::Acquire);
+    if stripe.load(Ordering::Relaxed) != before {
+        return None;
+    }
+    decode_staged(words)
+}
+
+pub(crate) fn observe_record(handle: u64) -> Option<Record> {
+    observe_words(stripe(handle), || read_words::<8>(handle))
+}
+
+#[test]
+fn optional_probe_skips_active_or_intervening_writes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let stripe = AtomicU64::new(1);
+    let valid = [VIEW_TAG, 7, 3, 0, 0, 0, 0, 0];
+    assert!(observe_words(&stripe, || panic!("busy stripe")).is_none());
+    stripe.store(STRIPE_DONE, Ordering::Release);
+    assert!(observe_words(&stripe, || {
+        stripe.fetch_add(STRIPE_DONE, Ordering::Release);
+        valid
+    }).is_none());
+    assert!(observe_words(&stripe, || [0; 8]).is_none());
+    assert_eq!(observe_words(&stripe, || valid).unwrap().i, 7);
+}
+
+fn decode_staged([tag, i, generation, a, b, c, d, e]: [u32; 8]) -> Option<Record> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 

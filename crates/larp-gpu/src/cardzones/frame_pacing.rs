@@ -37,9 +37,13 @@ fn benchmark_process(window: u64) {
     tracing::info!(window, cpu_us, threads, ram_mib, "Benchmark process");
 }
 
-fn benchmark_samples(window: u64, intervals_us: &[u32]) {
-    // Disjoint raw samples allow exact slowest tails across the
-    // selected windows, including 0.01% lows on long benchmarks.
+fn log_intervals(window: u64, intervals_us: &[u32], benchmark: bool) {
+    // Disjoint samples allow exact tails across gameplay windows too.
+    // Keep the benchmark format and its extra process counters separate.
+    if !benchmark {
+        tracing::info!(window, values_us = ?intervals_us, "Gameplay frame intervals");
+        return;
+    }
     tracing::info!(window, values_us = ?intervals_us, "Benchmark frame intervals");
     #[cfg(windows)]
     benchmark_process(window);
@@ -90,9 +94,7 @@ impl FramePacing {
             window, captured_unix_us, intervals_lost, samples, ge_50ms, ge_100ms, ge_250ms,
             ge_500ms, "Frame pacing: interval counts"
         );
-        if std::env::var_os("LARP_BENCH_DIR").is_some() {
-            benchmark_samples(window, intervals_us);
-        }
+        log_intervals(window, intervals_us, std::env::var_os("LARP_BENCH_DIR").is_some());
         self.add(intervals_us, intervals_lost);
         let Some([low, low_tenth, longest]) =
             crate::overlay::perf::frame_lows(self.minute.iter().map(|&us| us as f32 / 1_000.0))
@@ -117,17 +119,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn benchmark_log_preserves_every_interval_and_process_counter() {
+    fn raw_intervals_survive_both_modes_without_mixing_process_counters() {
         let name = format!("larp-bench-{}.log", std::process::id());
         let path = std::env::temp_dir().join(name);
         let file = std::fs::File::create_new(&path).unwrap();
         let dispatch = larp_core::logging::file_dispatch(file);
         let mut intervals = [16_667; 300];
         intervals[299] = 123_456;
-        tracing::dispatcher::with_default(&dispatch, || benchmark_samples(7, &intervals));
+        tracing::dispatcher::with_default(&dispatch, || {
+            log_intervals(7, &intervals, true);
+            log_intervals(8, &[20_003, 0, 264_029], false);
+        });
         drop(dispatch);
         let log = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
+        assert!(log.contains("Gameplay frame intervals window=8 values_us=[20003, 0, 264029]"));
+        assert!(!log.contains("Benchmark frame intervals window=8"));
+        assert!(!log.contains("Benchmark process window=8"));
         assert!(log.contains(&format!(
             "Benchmark frame intervals window=7 values_us={intervals:?}"
         )));

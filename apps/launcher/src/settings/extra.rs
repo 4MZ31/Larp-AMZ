@@ -79,7 +79,7 @@ pub(super) const EXTRA: &[Extra] = &[
     ("panel_color", 9, Menu, "Panel background", "black plum graphite navy petrol forest wine violet brown midnight", ""),
     ("panel_small_detail", 9, Menu, "Compact panel details", "1 0", ""),
     ("dred", 9, Env("LARP_D3D12_DRED"), "DRED diagnostics", "off on", "Write a separate diagnostic log if the device is lost"),
-    ("gpu_timings", 9, Launcher, "Detailed GPU timings", "on off", "Log stage, pass and lighting timings in gpu-timings.log"),
+    ("gpu_timings", 9, Launcher, "Detailed GPU timings", "on pacing off", "On logs GPU stages, passes and lighting. Pacing keeps frame intervals without GPU queries."),
     ("name_objects", 9, Env("LARP_NAME_OBJECTS"), "Name D3D12 objects", "off on", ""),
     ("stacks_at_kill", 9, Env("LARP_STACKS_AT_KILL"), "Stack traces on watchdog shutdown", "off on", ""),
     ("dlss_log", 9, Env("LARP_DLSS_LOG"), "DLSS log", "off on", ""),

@@ -131,6 +131,9 @@ fn command(
                 root.join("logs/prepare-gpu-timings.log"),
             )
             .env("LARP_LOG_PSO", "c49c97fcdd54a61a7f328acb102506fe");
+    } else if values["gpu_timings"] == "pacing" {
+        cmd.env("LARP_GPU_STAGE_TIMES", "pacing")
+            .env("LARP_GPU_REPORT_PATH", root.join("logs/prepare-gpu-timings.log"));
     }
     for (key, var) in [
         ("display_monitor", "LARP_DISPLAY_MONITOR"),
@@ -199,7 +202,7 @@ pub fn play(root: &Path, game: &Path, series_s: bool, values: &Values) -> Result
     let logs = log_folder(root, values);
     fs::create_dir_all(&logs).context("Cannot create the log folder")?;
     let output = File::create(logs.join("play.log")).context("Cannot open play.log")?;
-    if values["gpu_timings"] == "on" {
+    if values["gpu_timings"] != "off" {
         cmd.env("LARP_GPU_REPORT_PATH", logs.join("gpu-timings.log"));
     }
     // Duplicate the handle rather than pipe either stream to the launcher.

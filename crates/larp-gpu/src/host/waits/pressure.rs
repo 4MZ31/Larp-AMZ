@@ -62,6 +62,12 @@ pub(crate) fn sample_memory(margin: u64, limit: u64, native_amd: bool) {
         faults: ok.then_some(c.PageFaultCount),
         compact,
     };
+    if crate::incident::enabled() {
+        let [a, b, d, errors] = crate::residency::counts();
+        crate::incident::emit("pressure", 0, 255, [sample.unix_us, margin, limit,
+            sample.private_mib.unwrap_or(u64::MAX), sample.faults.map_or(u64::MAX, u64::from), compact as u64]);
+        crate::incident::emit("priority_counts", 0, 255, [a, b, d, errors, 0, 0]);
+    }
     let prev = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(sample);
     if let Some(prev) = prev {
         let faults = sample.faults.zip(prev.faults).map(|(a, b)| a.wrapping_sub(b));

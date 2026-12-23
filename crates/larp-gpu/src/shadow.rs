@@ -52,6 +52,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+mod probes;
+pub(crate) use probes::{observe_probes, probe_binding, probe_priorities};
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -138,6 +141,10 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Set only by the committed branch of owned_copy, never inferred
+    /// from a missing slab (alias heaps have no slab either).
+    committed_title: bool,
+    probe_hint: AtomicU8,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -304,10 +311,8 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
-        return None;
-    }
+    // (`crate::cardmem::reserve_copy`), and [`CARD_MOST`] at most.
+    let claim = crate::cardmem::reserve_copy(size)?;
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
@@ -315,6 +320,8 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    } else {
+        claim.commit_copy();
     }
     buffer
 }
@@ -404,11 +411,12 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
-        if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        }
+    let Some(claim) = crate::cardmem::reserve_copy(size) else {
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -416,6 +424,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if made.is_none() {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
     } else {
+        claim.commit_copy();
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
     made
@@ -1597,6 +1606,7 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    crate::heaps::trim_idle();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -1980,6 +1990,8 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            committed_title: false,
+            probe_hint: AtomicU8::new(0),
         }
     }
 
@@ -2038,6 +2050,7 @@ impl Shadow {
             slab = Some(placed);
             Some(buffer)
         });
+        let committed = pooled.is_none();
         let buffer = match pooled {
             Some(buffer) => buffer,
             None => host()?.owned_title_buffer(size, None)?,
@@ -2050,6 +2063,7 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.committed_title = committed;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);

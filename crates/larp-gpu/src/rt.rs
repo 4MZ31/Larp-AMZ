@@ -109,6 +109,9 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+mod trace;
+pub(crate) use trace::Window;
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -2007,6 +2010,7 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 }
 
 /// One structure of a call, as the host builds it.
+#[cfg_attr(test, derive(Default))]
 struct Job {
     dest: u64,
     top: bool,
@@ -2114,6 +2118,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let count = u64::from(count.min(4096));
+    let batch = trace::Batch::start(count);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches = ScratchBatch::new((0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect());
@@ -2153,7 +2158,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             jobs.push(job);
         }
     }
-    record(list, jobs, false);
+    record(list, jobs, false, batch);
 }
 
 /// The scratch the title gave the build of the structure at `dest`: its address `at` in the
@@ -2237,6 +2242,7 @@ fn post_asks(d: u64) -> Vec<u64> {
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let Some(ready) = ready() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
+    let batch = trace::Batch::start(u64::from(count.min(4096)));
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
     let mut jobs = Vec::new();
@@ -2262,7 +2268,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             jobs.push(job);
         }
     }
-    record(list, jobs, true);
+    record(list, jobs, true, batch);
 }
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
@@ -2522,11 +2528,19 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     Some(job)
 }
 
-/// The host's sizes of `job` built in full (an update's scratch beside them), into
-/// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
-/// build sets later (transforms, decoded indices and positions, the instances) present.
-fn size_job(ready: &Ready, job: &mut Job) {
-    let stand_in = ready.empty_gpu;
+fn final_addresses(job: &Job) -> bool {
+    job.transforms.is_empty() && job.decodes.is_empty() && job.positions.is_empty()
+}
+
+/// Prebuild only inspects the descriptors for the duration of the call. Borrow
+/// those that already have their final addresses. The patched path keeps its
+/// own copy, so no stand-in can survive in the actual build's inputs.
+fn sizing_geometries(
+    job: &Job, stand_in: u64, reference: bool,
+) -> std::borrow::Cow<'_, [D3D12_RAYTRACING_GEOMETRY_DESC]> {
+    if !reference && final_addresses(job) {
+        return std::borrow::Cow::Borrowed(&job.geometries);
+    }
     let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
         geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
@@ -2537,10 +2551,22 @@ fn size_job(ready: &Ready, job: &mut Job) {
     for g in job.positions.iter().map(|p| p.0) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
+    std::borrow::Cow::Owned(geometries)
+}
+
+/// The host's sizes of `job` built in full (an update's scratch beside them), into
+/// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
+/// build sets later (transforms, decoded indices and positions, the instances) present.
+fn size_job(ready: &Ready, job: &mut Job) {
+    let stand_in = ready.empty_gpu;
+    let geometries = sizing_geometries(job, stand_in, crate::incident::reference());
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    drop(geometries);
+    job.info = info;
 }
 
 thread_local! {
@@ -2593,11 +2619,32 @@ struct Header {
     descs: u64,
 }
 
+// Never group across even a 4 KiB page boundary. This only selects the
+// fast path: every read still goes through host::read_into and its checks.
+fn one_page(at: u64, bytes: u64) -> bool {
+    at != 0 && (at & 4095) + bytes <= 4096
+}
+
+fn pair(lo: u32, hi: u32) -> u64 {
+    u64::from(lo) | (u64::from(hi) << 32)
+}
+
 fn header(at: u64) -> Result<Header, Refusal> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
-        return Err(Refusal::Unreadable);
+    read_header(at, crate::incident::baseline_022(), read)
+}
+
+fn read_header(at: u64, baseline: bool, words: impl FnOnce(u64) -> Option<[u32; 6]>) -> Result<Header, Refusal> {
+    let (kind, flags, count, layout, descs) = if !baseline && one_page(at, 24)
+        && let Some([kind, flags, count, layout, lo, hi]) = words(at)
+    {
+        (kind, flags, count, layout, pair(lo, hi))
+    } else {
+        let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
+            (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
+        else {
+            return Err(Refusal::Unreadable);
+        };
+        (kind, flags, count, layout, descs)
     };
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
@@ -2634,17 +2681,30 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
+    read_geometry(g, stand_in, crate::incident::baseline_022(), read)
+}
+
+fn read_geometry(
+    g: u64, stand_in: u64, baseline: bool, tail: impl FnOnce(u64) -> Option<[u32; 13]>,
+) -> Result<Described, Refusal> {
     let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
     let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
+    // A procedural geometry is rejected from its first word alone. Only
+    // triangles use all 52 remaining bytes of the title description.
     if r(g)? != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
+    let (flags, transform, index_format, vertex_format, indices, vertices, ib, vb, stride_word) =
+        if !baseline && one_page(g, 56) && let Some(w) = tail(g + 4) {
+            (w[0], pair(w[1], w[2]), w[3], w[4], w[5], w[6], pair(w[7], w[8]), pair(w[9], w[10]), pair(w[11], w[12]))
+        } else {
+            // A failed range read never supplies partial data. Retry the
+            // original fields with their original failure ordering.
+            (
+                r(g + 4)?, r64(g + 8)?, r(g + 16)?, r(g + 20)?, r(g + 24)?,
+                r(g + 28)?, r64(g + 32)?, r64(g + 40)?, r64(g + 48)?,
+            )
+        };
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -2682,6 +2742,121 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         },
     };
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
+}
+
+#[cfg(test)]
+mod record_read_tests {
+    use super::{Described, Header, Refusal, one_page, read, read_geometry, read_header};
+
+    #[repr(align(4096))]
+    struct Pages([u32; 2048]);
+
+    const HEADER: [u32; 6] = [1, 0x843f, 4, 0, 0xcdab, 0xfedc];
+    const TRIANGLE: [u32; 14] = [0, 7, 11, 12, 53, 16, 8, 73, 21, 22, 31, 32, 0x800c, 5];
+
+    #[test]
+    fn grouped_reads_match_scalar_reads_and_retry_on_failure() {
+        let mut pages = Pages([0; 2048]);
+        let header = |h: Header| (h.top, h.flags, h.count, h.descs);
+        let geometry = |d: Described| {
+            // SAFETY: read_geometry constructs only triangle descriptors.
+            let t = unsafe { d.desc.Anonymous.Triangles };
+            (
+                (d.transform, d.index_format, d.vertex_format, d.indices, d.vertices, d.ib, d.vb, d.stride, d.swap),
+                (d.desc.Flags.0, t.Transform3x4, t.IndexCount, t.VertexCount, t.IndexFormat.0, t.VertexFormat.0,
+                 t.IndexBuffer, t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes),
+            )
+        };
+        // Offsets cover an unaligned qword, an exact page end, and a crossing.
+        for i in [1, 1018, 1022] {
+            pages.0[i..i + 6].copy_from_slice(&HEADER);
+            let at = pages.0[i..].as_ptr() as u64;
+            let expected = read_header(at, true, |_| panic!("baseline")).map(header);
+            assert_eq!(expected, Ok((false, 0x3f, 4, 0xfedc_0000_cdab)));
+            let mut tried = false;
+            let got = read_header(at, false, |p| {
+                tried = true;
+                assert_eq!(p, at);
+                read(p)
+            });
+            assert_eq!(tried, i != 1022);
+            assert_eq!(got.map(header), expected);
+            assert_eq!(read_header(at, false, |_| None).map(header), expected);
+        }
+        for i in [1, 1010, 1022] {
+            pages.0[i..i + 14].copy_from_slice(&TRIANGLE);
+            let at = pages.0[i..].as_ptr() as u64;
+            let expected = read_geometry(at, 128, true, |_| panic!("baseline")).map(geometry);
+            assert!(expected.is_ok());
+            let mut tried = false;
+            let got = read_geometry(at, 128, false, |p| {
+                tried = true;
+                assert_eq!(p, at + 4);
+                read(p)
+            });
+            assert_eq!(tried, i != 1022);
+            assert_eq!(got.map(geometry), expected);
+            assert_eq!(read_geometry(at, 128, false, |_| None).map(geometry), expected);
+        }
+    }
+
+    #[test]
+    fn grouped_reads_preserve_refusals_and_do_not_read_a_procedural_tail() {
+        assert!(!one_page(0, 24));
+        assert!(!one_page(u64::MAX, 56));
+        let mut pages = Pages([0; 2048]);
+        let at = pages.0.as_ptr() as u64;
+        pages.0[0] = 1;
+        assert_eq!(read_geometry(at, 0, false, |_| panic!("tail")).err(), Some(Refusal::Procedural));
+        assert_eq!(read_geometry(0, 0, false, |_| panic!("tail")).err(), Some(Refusal::Unreadable));
+        pages.0[..6].copy_from_slice(&HEADER);
+        pages.0[3] = 1;
+        assert_eq!(read_header(at, false, read).err(), Some(Refusal::Layout));
+        pages.0[2] = 0;
+        assert!(read_header(at, false, read).is_ok());
+        for (index, bad, why) in [(4, 1, Refusal::IndexFormat), (5, 0, Refusal::VertexFormat), (12, 3, Refusal::Alignment)] {
+            pages.0[..14].copy_from_slice(&TRIANGLE);
+            pages.0[index] = bad;
+            for baseline in [false, true] {
+                assert_eq!(read_geometry(at, 0, baseline, read).err(), Some(why));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark on process memory; run with --ignored --nocapture"]
+    fn benchmark_record_reads() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut pages = Pages([0; 2048]);
+        pages.0[..6].copy_from_slice(&HEADER);
+        pages.0[6..20].copy_from_slice(&TRIANGLE);
+        let at = pages.0.as_ptr() as u64;
+        assert!(read_header(at, false, read).is_ok() && read_geometry(at + 24, 128, false, read).is_ok());
+        const ROUNDS: usize = 2_000;
+        for name in ["header", "geometry"] {
+            let mut times = [[0u128; 7]; 2];
+            for i in 0..7 {
+                for step in 0..2 {
+                    let mode = (i + step) % 2;
+                    let start = Instant::now();
+                    for _ in 0..ROUNDS {
+                        if name == "header" {
+                            black_box(read_header(black_box(at), mode == 0, read).unwrap());
+                        } else {
+                            black_box(read_geometry(black_box(at + 24), 128, mode == 0, read).unwrap());
+                        }
+                    }
+                    times[mode][i] = start.elapsed().as_nanos();
+                }
+            }
+            let [scalar, grouped] = times.map(|mut t| {
+                t.sort_unstable();
+                t[3] as f64 / ROUNDS as f64
+            });
+            println!("rt_record {name} scalar_ns={scalar:.2} grouped_ns={grouped:.2}");
+        }
+    }
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
@@ -2971,22 +3146,32 @@ const T_UNREADABLE: usize = 2;
 
 /// Records `jobs` on the host list of the title's list `list`: the decodes and instance
 /// passes, then the builds and the compacted sizes.
-fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
+fn record(list: usize, jobs: Vec<Job>, rehydrate: bool, mut batch: Option<trace::Batch>) {
     let copies = COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if jobs.is_empty() {
+        if let Some(b) = batch {
+            b.report(0, rehydrate);
+        }
         return;
     }
     let Some(ready) = made() else { return };
+    let mut list_id = 0;
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+        if batch.is_some() {
+            list_id = l.id();
+        }
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
+        let passes = record_jobs(ready, l, jobs, rehydrate, batch.as_mut());
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
         }
     });
+    if let Some(b) = batch {
+        b.report(list_id, rehydrate);
+    }
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
     }
@@ -3008,7 +3193,76 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
 
 #[cfg(test)]
 mod indexed_table_tests {
-    use super::next_indexed;
+    use super::{Arc, Holds, InstanceUpload, Live, next_indexed};
+
+    fn snapshot(n: usize) -> Arc<Live> {
+        Arc::new(Live {
+            table: (0..n as u64 * 2).collect(),
+            offsets: (0..n as u32).collect(),
+            holds: Arc::new(Holds { buffers: vec![], leases: vec![], spans: vec![] }),
+            ranges: Arc::new(vec![]),
+        })
+    }
+
+    #[test]
+    fn only_a_complete_pair_from_the_same_snapshot_and_batch_is_reusable() {
+        let a = snapshot(3);
+        let b = snapshot(3); // Identical data, distinct generation.
+        let mut uploads = InstanceUpload::default();
+        assert_eq!(uploads.resolve(&a, false, || None), None);
+        assert_eq!(uploads.resolve(&a, false, || Some((1, 2))), Some((1, 2, false)));
+        assert_eq!(uploads.resolve(&a.clone(), false, || panic!("duplicate")), Some((1, 2, true)));
+        assert_eq!(uploads.resolve(&b, false, || None), None);
+        assert_eq!(uploads.resolve(&b, false, || Some((3, 4))), Some((3, 4, false)));
+        assert_eq!(uploads.resolve(&b, true, || Some((5, 6))), Some((5, 6, false)));
+        let mut next = InstanceUpload::default();
+        assert_eq!(next.resolve(&b, false, || Some((7, 8))), Some((7, 8, false)));
+        assert_eq!(next.resolve(&snapshot(0), false, || Some((9, 10))), Some((9, 10, false)));
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark, no driver calls; run with --ignored --nocapture"]
+    fn benchmark_instance_uploads() {
+        use std::{hint::black_box, time::Instant};
+
+        for (n, jobs) in [(256, 4), (4096, 5), (16384, 5)] {
+            let live = snapshot(n);
+            let mut table = vec![0; n * 2];
+            let mut offsets = vec![0; n];
+            let mut times = [[0u128; 7]; 2];
+            const ROUNDS: usize = 256;
+            for i in 0..7 {
+                for step in 0..2 {
+                    let mode = (step + i) % 2;
+                    let mut writes = 0;
+                    let start = Instant::now();
+                    for _ in 0..ROUNDS {
+                        let mut uploaded = InstanceUpload::default();
+                        for _ in 0..jobs {
+                            let result = uploaded.resolve(black_box(&live), black_box(mode == 0), || {
+                                table.copy_from_slice(&live.table);
+                                offsets.copy_from_slice(&live.offsets);
+                                black_box((&table, &offsets));
+                                writes += 1;
+                                Some((1, 2))
+                            });
+                            black_box(result.unwrap());
+                        }
+                    }
+                    times[mode][i] = start.elapsed().as_nanos();
+                    assert_eq!(writes, if mode == 0 { ROUNDS * jobs } else { ROUNDS });
+                }
+            }
+            let [baseline, reused] = times.map(|mut t| {
+                t.sort_unstable();
+                t[3] as f64 / ROUNDS as f64
+            });
+            println!(
+                "instance_upload entries={n} tlas={jobs} baseline_ns={baseline:.2} reused_ns={reused:.2} saved_bytes={}",
+                (jobs - 1) * n * 20,
+            );
+        }
+    }
 
     #[test]
     fn sorted_cursor_matches_linear_lookup_for_sparse_indices() {
@@ -3068,8 +3322,39 @@ mod indexed_table_tests {
     }
 }
 
+/// Only the two read-only SRVs of INSTANCES (t1/t2) are shared. The
+/// addresses belong to this list's scratch and never escape this batch.
+/// Keep an Arc to prevent address reuse when a concurrent BLAS change
+/// replaces the snapshot. Each TLAS still takes its own live() snapshot.
+#[derive(Default)]
+struct InstanceUpload(Option<(Arc<Live>, u64, u64)>);
+
+impl InstanceUpload {
+    fn resolve(
+        &mut self,
+        live: &Arc<Live>,
+        baseline: bool,
+        upload: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> Option<(u64, u64, bool)> {
+        if !baseline
+            && let Some((previous, table, offsets)) = &self.0
+            && Arc::ptr_eq(previous, live)
+        {
+            return Some((*table, *offsets, true));
+        }
+        // Publish the pair only after both allocations and copies succeed.
+        let (table, offsets) = upload()?;
+        if !baseline {
+            self.0 = Some((live.clone(), table, offsets));
+        }
+        Some((table, offsets, false))
+    }
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+fn record_jobs(
+    ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool, mut batch: Option<&mut trace::Batch>,
+) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
@@ -3146,6 +3431,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    let mut uploaded = InstanceUpload::default();
+    let baseline = crate::incident::baseline_021();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3164,14 +3451,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        let table_bytes = table.len() * 8;
+        let offset_bytes = offsets.len() * 4;
+        let Some((table_gpu, offsets_gpu, reused)) = uploaded.resolve(&live, baseline, || {
+            let (table_gpu, data) = l.scratch((table_bytes as u64).max(16))?;
+            // SAFETY: list-owned upload memory of at least table_bytes.
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table_bytes) };
+            let (offsets_gpu, data) = l.scratch((offset_bytes as u64).max(16))?;
+            // SAFETY: a distinct range of at least offset_bytes, also held by the list.
+            unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offset_bytes) };
+            Some((table_gpu, offsets_gpu))
+        }) else {
+            continue;
+        };
+        if let Some(b) = batch.as_deref_mut() {
+            b.instance_table(reused, (table_bytes + offset_bytes) as u64);
+        }
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
@@ -3201,6 +3496,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         tables.push((k, (out.clone(), holds, ranges)));
         written.push(out);
     }
+    drop(uploaded);
     if !written.is_empty() {
         let mut barriers = Vec::with_capacity(written.len() + 2);
         barriers.push(uav_barrier_for(&ready.counts));
@@ -3255,6 +3551,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 .and_then(|m| m.get(&job.dest))
                 .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
             let mut flags = job.flags;
+            let replacing = mapped.as_ref().is_some_and(|s| s.0 == job.top);
+            let mut reused_slab = false;
             let update = flags & 0x20 != 0;
             if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
@@ -3277,6 +3575,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
+                        reused_slab = true;
                         Some((s.3, s.4, s.5))
                     }
                     None => Lease::take(info.ResultDataMaxSizeInBytes)
@@ -3344,10 +3643,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // top level built before keeps the range it was built with, so a structure built
             // in place whose copy moved is read through its old copy until the next top-level
             // build: positions of before, bounded by that copy's own counts.
+            let mut primitives = 0;
             let range = if job.top {
                 job.array.clone()
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
+                primitives = triangles;
                 let own = m
                     .get(&job.dest)
                     .filter(|s| s.gpu == gpu)
@@ -3357,6 +3658,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     None
                 } else if let Some(own) = own {
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
+                    if let Some(b) = batch.as_deref_mut() {
+                        b.reused_positions += 1;
+                    }
                     Some(own)
                 } else {
                     allocate(len, triangles, false)
@@ -3366,6 +3670,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
                 range
             };
+            if let Some(b) = batch.as_deref_mut() {
+                b.accepted(job, updating, replacing, reused_slab, size, primitives);
+            }
             // Its compacted size's qword.
             let slot = post.as_ref().filter(|_| compactable).map(|p| {
                 slots += 1;
@@ -3481,12 +3788,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
     // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
-    if let Some(p) = &post {
-        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-    }
+    // At most two barriers in the same call. Keep both cases on the stack.
     // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    unsafe {
+        if let Some(p) = &post {
+            l4.ResourceBarrier(&[
+                uav_barrier(),
+                transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+        } else {
+            l4.ResourceBarrier(&[uav_barrier()]);
+        }
+    }
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3494,6 +3807,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    let start = batch.and_then(|b| b.begin(l, scratch_len, writes.len(), slots, decoded));
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -3512,6 +3826,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         l4.ResourceBarrier(&[uav_barrier()]);
     }
+    crate::cardzones::rt_end(l, start);
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }

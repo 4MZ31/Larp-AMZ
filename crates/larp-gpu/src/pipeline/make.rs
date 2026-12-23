@@ -49,6 +49,58 @@ use super::host::{GraphicsState, HostPipeline};
 // published it lives as long as Pending, including through the last GPU use.
 type PipelineSlot = OnceLock<Option<Box<HostPipeline>>>;
 
+/// Run alone with a private copy of the pipeline catalog, small index and
+/// original blobs. A synthetic compute blob can exceed the index's size
+/// limit even on Radeon. Require real driver acceptance of every chosen
+/// graphics recipe here, with no loose-file or compilation fallback.
+#[test]
+#[ignore = "isolated native Radeon fixture and LARP_TEST_PACK_PAIRS=recipe:blob,..."]
+fn packed_graphics_pipelines_from_local_recipes() {
+    use super::{blobs, created};
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let cache = PathBuf::from(std::env::var_os("LARP_CACHE_DIR").unwrap());
+    assert!(cache.is_absolute() && cache.ends_with("pack-fixture"));
+    let dir = cache.join("pipelines");
+    let pairs = std::env::var("LARP_TEST_PACK_PAIRS").unwrap();
+    let mut keys: HashMap<_, _> = pairs.split(',').map(|s| s.split_once(':').unwrap()).collect();
+    assert!(!keys.is_empty() && keys.len() == pairs.split(',').count());
+    let expected = keys.len() as u64;
+    assert!(crate::host::host_if_initialized().is_none());
+    larp_core::logging::init();
+    super::use_pipeline_cache(dir.clone());
+    crate::shader_cache::use_shader_cache(cache.join("shaders"));
+    crate::shader_replace::open().unwrap();
+    let host = crate::host::host().unwrap();
+    assert!(native_amd_ready());
+    blobs::load_small_blobs();
+    // Simulate the retention guard before creating any of the chosen PSOs.
+    blobs::trim_small_blobs(false);
+    let mut selected = Vec::new();
+    created::read_listed(&dir, |pending| {
+        let p = Arc::new(pending);
+        if let Some(name) = keys.remove(p.key()) {
+            assert!(p.graphics.is_some() && blobs::on_disk(name));
+            selected.push(p.clone());
+        }
+        p
+    })
+    .unwrap();
+    assert!(keys.is_empty(), "all requested recipes must be present");
+    for p in selected {
+        p.asked.store(1, Relaxed);
+        blobs::in_play(|| p.make());
+        assert!(p.made.get().is_some_and(Option::is_some));
+    }
+    assert_eq!(blobs::PACK_HITS_IN_PLAY.load(Relaxed), expected);
+    assert_eq!(blobs::LOADED.load(Relaxed), expected);
+    assert_eq!(blobs::MADE.load(Relaxed), 0);
+    // SAFETY: this test owns a live host throughout the isolated run.
+    unsafe { host.device.GetDeviceRemovedReason().unwrap() };
+    eprintln!("Packed graphics PSOs accepted by D3D12: {expected}, compiled: 0");
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     // Immutable even for disk-only recipes. Drop the spare capacity and
@@ -482,6 +534,8 @@ const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+// At one GiB even the bounded compact index yields to the rest of the process.
+static SMALL_BLOB_CRITICAL: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
@@ -514,6 +568,9 @@ fn refresh_drawn_commit_guard() {
 }
 
 fn observe_drawn_commit(commit: &SystemCommit) {
+    if commit.headroom() < 1 << 30 {
+        SMALL_BLOB_CRITICAL.store(true, Ordering::Relaxed);
+    }
     if drawn_commit_headroom_low(commit.headroom()) {
         DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
@@ -1218,15 +1275,16 @@ impl MemoryWindow {
 
 /// Calls completed during play and their session peaks. Emitted by the
 /// watchdog reporter only when one of the counters changes.
-fn report_live_pipeline_waits(previous: &mut (u64, u64, u64, u64)) {
+fn report_live_pipeline_waits(previous: &mut (u64, u64, u64, u64, u64)) {
     let warm = LIVE_WARM_COUNT.load(Ordering::Relaxed);
     let worker = LIVE_WORKER_COUNT.load(Ordering::Relaxed);
     let kept = anticipate::KEPT.load(Ordering::Relaxed);
     let hits = anticipate::HITS.load(Ordering::Relaxed);
-    if *previous == (warm, worker, kept, hits) {
+    let pack_hits = super::blobs::PACK_HITS_IN_PLAY.load(Ordering::Relaxed);
+    if *previous == (warm, worker, kept, hits, pack_hits) {
         return;
     }
-    *previous = (warm, worker, kept, hits);
+    *previous = (warm, worker, kept, hits, pack_hits);
     // Only the watchdog samples system commit, never a draw waiting on a
     // worker. The guard stays latched even if Windows later grows the limit.
     let commit = SystemCommit::sample();
@@ -1237,6 +1295,7 @@ fn report_live_pipeline_waits(previous: &mut (u64, u64, u64, u64)) {
         resident_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
         anticipated_kept = kept,
         anticipated_ready_on_first_draw = hits,
+        in_play_small_blob_hits = pack_hits,
         warm_claims = warm,
         warm_claim_max_us = LIVE_WARM_MAX_US.load(Ordering::Relaxed),
         worker_waits = worker,
@@ -1264,7 +1323,7 @@ fn feeder() {
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
             let mut last_pacing = Instant::now();
-            let mut previous_pacing = (0, 0, 0, 0);
+            let mut previous_pacing = (0, 0, 0, 0, 0);
             let mut memory = MemoryWindow::default();
             let report_memory = crate::cardzones::stage_times();
             loop {
@@ -1767,6 +1826,9 @@ fn listed() {
         let mut catalog = (native_amd_ready() && keep_drawn_pipelines_enabled()
             && !keep_graphics_pipelines() && SystemCommit::sample().as_ref().is_some_and(anticipate::enough_room))
             .then(anticipate::Catalog::default);
+        if catalog.is_some() && !preparation::bootstrapping() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+            super::blobs::load_small_blobs();
+        }
         let with_variant = super::created::quads();
         let [mut queued, mut variants] = [0u64; 2];
         // What is read here is also what the first save of the list needs
@@ -1953,8 +2015,18 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        let mut trimmed_blobs = false;
+        let mut released_blobs = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            if !released_blobs && DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+                let critical = SMALL_BLOB_CRITICAL.load(Ordering::Relaxed);
+                if (!trimmed_blobs || critical) && native_amd_ready() {
+                    super::blobs::trim_small_blobs(critical);
+                }
+                trimmed_blobs = true;
+                released_blobs = critical;
+            }
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
@@ -2006,6 +2078,7 @@ fn progress() {
                         recipe_bytes = size_of::<Pending>(),
                         resident_payload_bytes = size_of::<HostPipeline>(),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                        small_blob_hits = super::blobs::PACK_HITS.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
@@ -2019,6 +2092,7 @@ fn progress() {
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    report_shader_work();
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
@@ -3131,6 +3205,28 @@ thread_local! {
     static WORKER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     /// Whether this thread is inside the compile of a pipeline.
     static COMPILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Successful initializations of the two per-container OnceLocks, split
+/// by first producer. Cache reads and replacements count as ready too.
+/// Neither a subsequent use nor a manifest-only skip initializes a shader.
+static READY_SHADERS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+pub(super) fn note_shader_ready(quad: bool) {
+    let worker = WORKER_SLOT.get() != usize::MAX;
+    READY_SHADERS[usize::from(quad)][usize::from(worker)].fetch_add(1, Ordering::Relaxed);
+}
+
+fn report_shader_work() {
+    let [[base_other, base_worker], [quad_other, quad_worker]] =
+        READY_SHADERS.each_ref().map(|row| row.each_ref().map(|n| n.load(Ordering::Relaxed)));
+    tracing::info!(
+        unique_shaders = base_other + base_worker,
+        unique_worker_shaders = base_worker,
+        quad_shaders = quad_other + quad_worker,
+        worker_quad_shaders = quad_worker,
+        "pipelines: distinct shaders ready since startup, including cache hits"
+    );
 }
 
 /// A worker's compile of `p`: noted for the guard while it lasts.

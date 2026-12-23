@@ -81,9 +81,9 @@ impl Replay {
     fn new(pads: Vec<PadState>, times: Vec<u64>) -> Self {
         assert_eq!(pads.len(), times.len());
         Self {
+            source: Vec::with_capacity(super::replay_capacity(pads.len())),
             pads,
             times,
-            source: Vec::new(),
             origin: None,
             last_poll: None,
             camera_error: [0.; 2],
@@ -136,6 +136,21 @@ impl Replay {
         self.source
             .last()
             .is_some_and(|&i| matches!(i, FIRST_MOVE..=FIRST_RELEASE | AIM..=LAST_RELEASE | BOAT..))
+    }
+
+    // Keep diagnostics aligned to the published source, including repeated
+    // polls and the two release samples covered by the active view observer.
+    pub(super) fn incident_position(&self) -> Option<(u32, u8)> {
+        let &source = self.source.last()?;
+        let phase = match source {
+            FIRST_MOVE..=FIRST_RELEASE => 2,
+            AIM..=LAST_RELEASE => 4,
+            BOAT.. => 6,
+            AIM.. => 5,
+            FIRST_MOVE.. => 3,
+            _ => 1,
+        };
+        Some((source as u32, phase))
     }
 
     // Time rounding can bias successive turns in the same direction. Compare
@@ -279,6 +294,31 @@ impl Replay {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn incident_position_only_observes_the_last_published_source() {
+        let mut replay = Replay::fixture(vec![PadState::default(); 2]);
+        assert_eq!(replay.incident_position(), None);
+        for (tick, phase) in [
+            (0, 1),
+            (FIRST_MOVE - 1, 1),
+            (FIRST_MOVE, 2),
+            (FIRST_RELEASE, 2),
+            (FIRST_RELEASE + 1, 3),
+            (AIM - 1, 3),
+            (AIM, 4),
+            (AIM, 4),
+            (LAST_RELEASE, 4),
+            (LAST_RELEASE + 1, 5),
+            (BOAT - 1, 5),
+            (BOAT, 6),
+            (REFERENCE_TICKS - 1, 6),
+        ] {
+            replay.source.push(tick);
+            assert_eq!(replay.incident_position(), Some((tick as u32, phase)));
+            assert_eq!(replay.in_active_leg(), phase % 2 == 0);
+        }
+    }
 
     #[test]
     fn timing_requires_exact_length_positive_intervals_total_and_hash() {

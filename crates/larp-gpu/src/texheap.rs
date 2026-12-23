@@ -58,6 +58,7 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_small_free(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
@@ -114,6 +115,20 @@ pub(crate) struct Placement {
     pub small: bool,
 }
 
+/// ReuseSmall is strictly opportunistic. The shim will only try the
+/// existing 4 KiB pool and will never fall back to another alignment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Policy {
+    Normal,
+    ReuseSmall,
+}
+
+pub(crate) fn small_free() -> u64 {
+    let Some(Some(allocator)) = ALLOCATOR.get() else { return 0 };
+    // SAFETY: the allocator and its fixed-size pools live for the run.
+    unsafe { larp_d3d12ma_small_free(allocator.0) }
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -123,11 +138,14 @@ pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
+    policy: Policy,
 ) -> Option<(ID3D12Resource, Placement)> {
-    let allocator = allocator(host)?;
+    let (allocator, grow) = match policy {
+        Policy::Normal => (allocator(host)?, i32::from(crate::cardmem::may_grow(BLOCK))),
+        Policy::ReuseSmall => (ALLOCATOR.get()?.as_ref()?, 2), // shim.cpp: EXISTING_SMALL
+    };
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -136,7 +154,7 @@ pub(crate) fn texture(
             host.device.as_raw(),
             desc,
             state.0,
-            grow.into(),
+            grow,
             &mut texture,
             &mut bytes,
             &mut how,
@@ -144,6 +162,18 @@ pub(crate) fn texture(
         )
     };
     if made.is_err() || texture.is_null() {
+        if policy == Policy::ReuseSmall {
+            // S_FALSE means unsupported size/alignment or no free piece.
+            // Never consume the demand path's first error reporting slot.
+            if made != windows::Win32::Foundation::S_FALSE {
+                static PROBE: std::sync::Once = std::sync::Once::new();
+                PROBE.call_once(|| tracing::error!(
+                    error = %windows::core::Error::from(made), bytes,
+                    "small mip placement failed, leaving the demand path available"
+                ));
+            }
+            return None;
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(

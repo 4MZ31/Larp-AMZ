@@ -88,6 +88,9 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+mod subresources;
+pub(crate) use subresources::{normalize_subresources, plane_range};
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -372,11 +375,11 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
 }
 
-/// The barriers that take the whole of a depth texture from the common
+/// The barriers that take the selected depth plane range from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
-/// where an entry takes the whole texture out of UNORDERED_ACCESS.
-pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture; 2] {
+/// where an entry leaves UNORDERED_ACCESS. Stencil is copied separately.
+pub(crate) fn depth_written(texture: &crate::resource::HostTexture, sub: [u32; 6]) -> [Texture; 2] {
     use windows::core::Interface;
     let resource = texture.texture.as_raw();
     let (common, write) = (LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE);
@@ -386,7 +389,7 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
             access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
             layout: [common, write],
             resource,
-            sub: WHOLE,
+            sub,
             flags: 0,
         },
         Texture {
@@ -394,7 +397,7 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
             access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
             layout: [write, common],
             resource,
-            sub: WHOLE,
+            sub,
             flags: 0,
         },
     ]
@@ -751,6 +754,12 @@ impl Read {
         if copy.rest().is_some() {
             return;
         }
+        let Some(sub) = normalize_subresources(copy.shape(), r.sub) else {
+            crate::host::fail(format_args!(
+                "texture barrier outside host shape {:?}: range {:?}, layouts {:?}, resource {resource:?}",
+                copy.shape(), r.sub, r.layout
+            ));
+        };
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
@@ -768,9 +777,9 @@ impl Read {
             self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
+                self.twins.push((true, at, twin, sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+                self.twins.push((false, at, twin, sub));
             }
         }
         self.textures.push(Texture {
@@ -778,7 +787,7 @@ impl Read {
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),
-            sub: r.sub,
+            sub,
             flags: r.flags,
         });
         self.says.push((at, written_layout(r.layout[1])));
@@ -1042,7 +1051,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+            list.stated(&read.copies[at], texture.sub, texture.layout, says);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -1419,8 +1428,7 @@ pub(crate) mod stats {
     pub(crate) const BRACKETS: usize = 30;
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
-    pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    const COUNTERS: usize = 33;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -1505,12 +1513,10 @@ pub(crate) mod stats {
             "  the layer's own on title textures per frame: {:.1} subresource ranges taken to a copy layout and back at \
              a submission (uploads, the copy back, the capture, the present); at the title's barriers of depth \
              textures with a colour twin, {:.1} twins given what the depth texture holds (entering UNORDERED_ACCESS) \
-             and {:.1} depth textures what the twin holds (leaving it), {:.1} not given (a range of a depth texture \
-             with a stencil plane; must be 0)",
+             and {:.1} depth textures what the twin holds (leaving it)",
             c[BRACKETS],
             c[TWINS_IN],
             c[TWINS_OUT],
-            c[TWINS_NOT],
         );
         {
             let moved = MOVED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();

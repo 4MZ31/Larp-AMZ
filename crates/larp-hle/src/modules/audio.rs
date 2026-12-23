@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
+use larp_gpu::incident;
+
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -977,6 +979,9 @@ impl Xma {
             first = false;
         }
         let took = start.elapsed();
+        if (took.as_millis() >= 4 || (incident::deep() && took.as_micros() >= 500)) && incident::enabled() {
+            incident::emit("xma_decode", 0, 255, [took.as_micros() as u64, u64::from(active), 0, 0, 0, 0]);
+        }
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
@@ -1248,6 +1253,7 @@ fn wake_decoder() {
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
             .map_or(1, |p| p.clamp(-2, 2));
+        let spawn = incident::enabled().then(Instant::now);
         tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
@@ -1257,6 +1263,9 @@ fn wake_decoder() {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
                     // SAFETY: this thread's own priority.
                     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                }
+                if let Some(spawn) = spawn {
+                    incident::emit("xma_start", 0, 255, [spawn.elapsed().as_micros() as u64, 0, 0, 0, 0, 0]);
                 }
                 let mut busy = Vec::new();
                 loop {
@@ -1487,7 +1496,9 @@ extern "system" fn submit(
             tracing::info!(command, "first coprocessor command of this kind");
         }
     }
+    let start = incident::enabled().then(Instant::now);
     let mut state = state(this);
+    let lock_us = start.map(|t| t.elapsed().as_micros() as u64);
     let word = |at: usize| -> Option<u32> {
         // SAFETY: the command's data starts with these u32 fields.
         (!data.is_null()).then(|| unsafe { data.cast::<u32>().add(at).read_unaligned() })
@@ -1523,6 +1534,13 @@ extern "system" fn submit(
     {
         // SAFETY: a u32 in a heap block, which the title reads as volatile.
         unsafe { word.cast::<u32>().write_volatile(1) };
+    }
+    drop(state);
+    if let (Some(t), Some(lock_us)) = (start, lock_us) {
+        let us = t.elapsed().as_micros() as u64;
+        if us >= 4_000 || (incident::deep() && us >= 500) {
+            incident::emit("acp_command", 0, 255, [us, lock_us, u64::from(command), u64::from(notification != 0), 0, 0]);
+        }
     }
     S_OK
 }

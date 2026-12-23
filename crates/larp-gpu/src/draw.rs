@@ -1165,6 +1165,69 @@ enum Source {
     Own(usize),
 }
 
+impl Placed {
+    // The exact words selected by stage_lists, including a reused table
+    // and a private copy with a byte-view or twin override.
+    fn probe_word<'a>(&self, k: usize, own: &[u32], table: impl FnOnce(At) -> &'a [u32]) -> Option<u32> {
+        let words = match self.source {
+            Source::Table(at) => table(at).get(..self.len)?,
+            Source::Own(start) => own.get(start..start.checked_add(self.len)?)?,
+        };
+        words.get(k).copied()
+    }
+}
+
+fn probe_record_handle(table: u64, heap_end: u64, k: usize) -> Option<u64> {
+    let at = table.checked_add((k as u64).checked_mul(32)?)?;
+    let left = heap_end.checked_sub(at)?;
+    (left >= 32 && left.is_multiple_of(32)).then_some(at)
+}
+
+// A carried byte view is an offset in the fed heap, not a staged
+// descriptor. Verify its exact 16-byte unit and the actual view limit
+// without asking for a new heap view. Other entries use the staged slot.
+fn probe_range(span: (u64, u64), at: u64, len: u64, bytes_word: Option<u32>) -> bool {
+    use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_REACH};
+    let Some(offset) = at.checked_sub(span.0) else { return false };
+    let Some(end) = offset.checked_add(len) else { return false };
+    len != 0 && end <= span.1 && at.checked_add(len).is_some()
+        && bytes_word.is_none_or(|word| {
+            word & BYTES_IN_HEAP != 0 && end <= CONSTANTS_REACH
+                && offset == u64::from(word ^ BYTES_IN_HEAP) * 16
+        })
+}
+
+#[test]
+fn activate_probe_observes_final_word_and_checks_extent() {
+    use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_REACH};
+    let words = [11, 12, 13];
+    for at in [At::Slot(0), At::Persistent(8)] {
+        let mut p = Placed { slot: 0, source: Source::Table(at), len: 3, chunk: 0, offset: 0 };
+        for _ in 0..2 {
+            assert_eq!(p.probe_word(2, &[], |_| &words), Some(13));
+        }
+        p.source = Source::Own(1);
+        assert_eq!(p.probe_word(2, &[1, 2, 3, 4], |_| unreachable!()), Some(4));
+        assert_eq!(p.probe_word(3, &[1, 2, 3, 4, 5], |_| unreachable!()), None);
+        p.source = Source::Own(usize::MAX);
+        assert_eq!(p.probe_word(0, &[], |_| unreachable!()), None);
+    }
+    assert_eq!(probe_record_handle(32, 1664, 50), Some(1632));
+    assert_eq!(probe_record_handle(32, 1663, 50), None);
+    assert_eq!(probe_record_handle(32, 1664, 51), None);
+    assert_eq!(probe_record_handle(u64::MAX - 10, u64::MAX, 1), None);
+    let span = (32, 64);
+    assert!(probe_range(span, 48, 48, None));
+    assert!(probe_range(span, 48, 48, Some(BYTES_IN_HEAP | 1)));
+    assert!(!probe_range(span, 48, 48, Some(BYTES_IN_HEAP | 2)));
+    assert!(!probe_range(span, 48, 48, Some(1)));
+    assert!(!probe_range(span, 48, 49, None));
+    assert!(!probe_range(span, 31, 1, None));
+    assert!(!probe_range(span, 32, 0, None));
+    assert!(!probe_range((0, u64::MAX), 16, CONSTANTS_REACH, Some(BYTES_IN_HEAP | 1)));
+    assert!(!probe_range((1, u64::MAX), u64::MAX, 1, None));
+}
+
 /// The staged slots (`crate::descriptor::stage::numbered`) a draw state's
 /// tables named in its host list, a bit each: named (the state's lists
 /// named the slot since it was made live, [`State::live`]), and made
@@ -2025,8 +2088,8 @@ struct Had {
 /// sets root arguments on the list, a pass of the layer's, sets its own
 /// root signature for them, after which the next bind sets the pipeline's
 /// again (`State::host_compute_lost`, `State::set_again`). A dword written
-/// alone into a block of constants leaves the block not known
-/// ([`Sent::forget`]).
+/// alone invalidates its block unless the split command restores that
+/// exact word before any new bind ([`Sent::restored_group_base`]).
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
@@ -2042,6 +2105,26 @@ impl Sent {
     fn forget(&mut self, compute: bool, param: u32) {
         if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
             h.kind = 0;
+        }
+    }
+
+    /// A bind normally set USER_GROUP_BASE to zero already. Only elide
+    /// that first write if this list knows the exact compute root word.
+    /// Later parts change it without updating this cache, so always write
+    /// those and restore zero before another bind.
+    fn write_group_base(&self, param: u32, word: u32, base: u32, reference: bool) -> bool {
+        base != 0 || reference || !self.had[1].get(param as usize).is_some_and(|h| {
+            h.kind == Arg::Constants as u8 && h.words.get(word as usize) == Some(&0)
+        })
+    }
+
+    /// Only after the last part explicitly restored zero. Between the
+    /// bind and restore, Dispatch and our rootless ExecuteIndirect signature
+    /// (one DISPATCH argument, no root arguments) change no other word.
+    /// The clamp uses its own root *before* bind and invalidates host_roots.
+    fn restored_group_base(&mut self, param: u32, word: u32, baseline: bool) {
+        if self.write_group_base(param, word, 0, baseline) {
+            self.forget(true, param);
         }
     }
 
@@ -2156,6 +2239,65 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
 #[cfg(test)]
 mod constant_span_tests {
     use super::{State, constant_span};
+
+    #[test]
+    fn split_dispatch_skips_only_a_proven_first_zero() {
+        let mut sent = super::Sent::default();
+        sent.update_constants(false, 1, &[7, 0]);
+        assert!(sent.write_group_base(1, 1, 0, false));
+        sent.update_constants(true, 1, &[7, 0]);
+        assert!(sent.write_group_base(0, 1, 0, false));
+        assert!(sent.write_group_base(1, 0, 0, false));
+        assert!(sent.write_group_base(1, 2, 0, false));
+        // Compare values seen by every dispatch, including an empty
+        // final part. The last, unconditional restore is separate.
+        for reference in [true, false] {
+            let mut writes = 0;
+            let mut word = 0;
+            for part in 0..crate::indirect::SPLIT {
+                let base = part * crate::indirect::PART;
+                if sent.write_group_base(1, 1, base, reference) {
+                    writes += 1;
+                    word = base;
+                }
+                assert_eq!(word, base);
+            }
+            assert_eq!(writes, crate::indirect::SPLIT - u32::from(!reference));
+        }
+        sent.forget(true, 1);
+        assert!(sent.write_group_base(1, 1, 0, false));
+        sent.update_constants(true, 1, &[7, 0]);
+        sent.begin(true);
+        assert!(sent.write_group_base(1, 1, 0, false));
+    }
+
+    #[test]
+    fn restored_dispatch_block_requires_original_zero_and_same_root() {
+        for baseline in [false, true] {
+            let mut s = super::Sent::default();
+            let original = [9, 0, 3, 5];
+            s.update_constants(true, 2, &original);
+            let mut driver = original;
+            for base in [0, crate::indirect::PART] {
+                if s.write_group_base(2, 1, base, false) {
+                    driver[1] = base;
+                }
+                assert_eq!(driver, [9, base, 3, 5]);
+            }
+            driver[1] = 0;
+            s.restored_group_base(2, 1, baseline);
+            let changed = [9, 0, 4, 5];
+            let range = s.update_constants(true, 2, &changed);
+            assert_eq!(range, if baseline { 0..4 } else { 2..3 });
+            driver[range.clone()].copy_from_slice(&changed[range]);
+            assert_eq!(driver, changed);
+            s.restored_group_base(2, 0, baseline);
+            assert_eq!(s.update_constants(true, 2, &changed), 0..4);
+            s.begin(true);
+            s.restored_group_base(2, 1, baseline);
+            assert_eq!(s.update_constants(true, 2, &changed), 0..4);
+        }
+    }
 
     #[test]
     fn root_changes_and_list_reset_invalidate_cached_words() {
@@ -3014,6 +3156,19 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
+        self.prepare_ready(list, p, indexed, mesh, geometry)
+    }
+
+    /// The caller has already checked the skip list and obtained the
+    /// immutable base pipeline. Always select the live quad variant here.
+    fn prepare_ready(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        indexed: bool,
+        mesh: bool,
+        geometry: Option<lighting_probe::Geometry>,
+    ) -> bool {
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
@@ -3318,6 +3473,17 @@ impl State {
                 );
                 return false;
             }
+            if compute && list_view.is_some() && stage.shader.hash == "39f0e9aeb156a61c" {
+                let sample = crate::shadow::observe_probes();
+                for (id, root, entry) in [(50, 0, 50), (28, 0, 28), (114, 1, 14)] {
+                    if (sample || (id == 50 && crate::shadow::probe_priorities()))
+                        && self.track_activate_view(id, root, entry).is_none()
+                    {
+                        crate::shadow::probe_binding(id, None);
+                    }
+                }
+            }
+
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = t.stores;
@@ -4135,6 +4301,67 @@ impl State {
         stores
     }
 
+    // Inspect only the list actually bound. A record that changed since
+    // the bind, an unstaged view, or a missing copy is not resolved by a
+    // second shadow lookup: that could select or create another buffer.
+    fn track_activate_view(&self, slot: u64, root: u8, k: usize) -> Option<()> {
+        use crate::descriptor::stage;
+        let placed = self.scratch.starts.iter().find(|p| p.slot == root)?;
+        let word = placed.probe_word(k, &self.scratch.words, |at| &self.built_ref(true, at).words)?;
+        let &Root::Table(table) = self.compute.get(usize::from(root))? else { return None };
+        if self.heaps[0] == 0 || self.live.serial() == 0 {
+            return None;
+        }
+        let heap = crate::descriptor::heap(self.heaps[0] as This);
+        heap.index(table)?;
+        let record = crate::descriptor::observe_record(probe_record_handle(table, heap.end(), k)?)?;
+        let taken;
+        let (copy, at, len, bytes) = if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+            // Only T0[28] reads a raw SRV. T0[50] requires a typed
+            // descriptor and T1[14] is a writable atomic counter.
+            if slot != 28 {
+                return None;
+            }
+            let (at, len) = stage::carried_bytes(&record)?;
+            let len = u64::from(len);
+            (crate::heapfeed::copy_holding(at, len)?, at, len, Some(word))
+        } else {
+            if !heap.staged_region_ready() || stage::numbered(word).is_none() {
+                return None;
+            }
+            taken = stage::observe(&record, &self.live)?;
+            if taken.index() != word {
+                return None;
+            }
+            let ((copy, at, len), _, _) = taken.answer()?;
+            (copy, at, len, None)
+        };
+        if !probe_range(copy.span(), at, len, bytes) {
+            return None;
+        }
+        crate::shadow::probe_binding(slot, Some((copy.as_ref(), at, len)));
+        Some(())
+    }
+
+    // Table positions, not guest addresses. Entries reached dynamically
+    // inside the shader cannot be inferred from its static declarations.
+    fn probe_binding(&self, stage: &crate::pipeline::host::Stage) -> [u64; 3] {
+        let table_index = |slot: u8, dwords: u32| {
+            let &Root::Table(table) = self.compute.get(slot as usize)? else { return None };
+            let handle = table.checked_add(u64::from(dwords) * 4)?;
+            let heap = self.heap_of(table)?;
+            heap.index(handle)
+        };
+        let pair = |a: Option<u32>, b: Option<u32>| {
+            u64::from(a.unwrap_or(u32::MAX)) | (u64::from(b.unwrap_or(u32::MAX)) << 32)
+        };
+        let slot = |i: usize| stage.plan.tables.get(i).and_then(|t| table_index(t.slot, 0));
+        let first = |kind| stage.plan.table_used.iter().find(|u| u.kind == kind)
+            .and_then(|u| table_index(u.slot, u.table_offset_dwords));
+        let [x, y, z] = stage.translated().threads.unwrap_or_default().map(u64::from);
+        [pair(slot(0), slot(1)), pair(first(ResourceType::Srv), first(ResourceType::Uav)), x | (y << 16) | (z << 32)]
+    }
+
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
@@ -4174,12 +4401,16 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        let asked = [x, y, z];
+        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let probe = p.stages.first().and_then(|stage| {
+            crate::cardzones::probes::prepare(list, &stage.shader.hash,
+                crate::cardzones::probes::Arguments::Direct([x, y, z]), || self.probe_binding(stage))
+        });
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -4191,25 +4422,31 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match group_base(p) {
-            Some((param, dword)) if x > crate::indirect::PART => {
+        crate::cardzones::probes::advance(list, probe);
+        let baseline = crate::incident::baseline_021();
+        match direct_split_base(x, baseline, || group_base(p)) {
+            Some((param, dword)) => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
+                let reference = crate::incident::reference();
                 unsafe {
                     let mut base = 0;
                     while base < x {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
+                        if self.sent.write_group_base(param, dword, base, reference) {
+                            list.list.SetComputeRoot32BitConstant(param, base, dword);
+                        }
                         list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
                         base += crate::indirect::PART;
                     }
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
-                self.sent.forget(true, param);
+                self.sent.restored_group_base(param, dword, baseline || reference);
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        crate::cardzones::probes::advance(list, probe);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -6797,10 +7034,9 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
+        // matches_kind has rejected every other argument kind.
+        let baseline_022 = crate::incident::baseline_022();
+        let Some(signature) = command_signature(kind, stride, baseline_022) else {
             why("no host signature");
             return false;
         };
@@ -6817,9 +7053,20 @@ impl State {
         let exempt = based
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let reference = crate::incident::reference();
+        let baseline = crate::incident::baseline_021() || reference;
+        let parts = split_signature(based.filter(|_| exempt.is_none()), reference, || {
+            host_signature(DISPATCH, crate::indirect::PART_BYTES as u32)
+        });
+        let probe = if kind == DISPATCH && let Some(stage) = p.stages.first() {
+            crate::cardzones::probes::prepare(list, &stage.shader.hash,
+                crate::cardzones::probes::Arguments::Indirect {
+                    buffer: args.id(), offset, max, stride,
+                    counter: counter.as_ref().map(|(s, _)| s.id()), copied: false,
+                }, || self.probe_binding(stage))
+        } else {
+            None
+        };
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -6838,11 +7085,11 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
+            // args is an Arc<Shadow> held through ExecuteIndirect. Only a
+            // split needs a distinct owned scratch buffer.
+            let bounded = indirect_record(&args.buffer, offset, parts.is_some(), baseline, || {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
-            } else {
-                Some((args.buffer.clone(), offset))
-            };
+            });
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
@@ -6854,7 +7101,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
+                crate::indirect::record_check(list, (bounded.as_ref(), at), tag.unwrap_or(u32::MAX))
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -6868,8 +7115,19 @@ impl State {
             (bounded, at)
         };
         let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED, lighting_probe::Geometry::Indirect { indexed: kind == INDEXED, max, stride }),
-            MESH => self.prepare_for(list, false, true, None),
+            DRAW | INDEXED | MESH => {
+                let indexed = kind == INDEXED;
+                let mesh = kind == MESH;
+                let geometry = (!mesh).then_some(lighting_probe::Geometry::Indirect { indexed, max, stride });
+                if baseline_022 {
+                    self.prepare_for(list, indexed, mesh, geometry)
+                } else {
+                    // Same recording call. No title pipeline change since
+                    // the successful lookup. Argument refresh and the
+                    // compute-only clamp cannot replace the base pipeline.
+                    self.prepare_ready(list, p, indexed, mesh, geometry)
+                }
+            }
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
@@ -6894,7 +7152,7 @@ impl State {
                 host: if parts.is_some() {
                     Err("clamped into the scratch buffer in parts: not read".to_owned())
                 } else {
-                    Ok((bounded.clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
+                    Ok((bounded.as_ref().clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
                 },
             }),
         );
@@ -6904,28 +7162,36 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        if parts.is_none() {
+            crate::cardzones::probes::snapshot(list, probe, bounded.as_ref(), at);
+        }
+        crate::cardzones::probes::advance(list, probe);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
+                    let base = part * crate::indirect::PART;
+                    if self.sent.write_group_base(*param, *dword, base, reference) {
+                        list.list.SetComputeRoot32BitConstant(*param, base, *dword);
+                    }
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.list.ExecuteIndirect(signature, 1, bounded.as_ref(), at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
-                self.sent.forget(true, *param);
+                self.sent.restored_group_base(*param, *dword, baseline);
             } else {
                 list.list.ExecuteIndirect(
-                    &signature,
+                    signature.as_ref(),
                     max,
-                    &bounded,
+                    bounded.as_ref(),
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
             }
         };
+        crate::cardzones::probes::advance(list, probe);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7025,6 +7291,338 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
     let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
     Some((param, word.index))
+}
+
+#[inline]
+fn direct_split_base(
+    x: u32,
+    baseline: bool,
+    lookup: impl FnOnce() -> Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if x > crate::indirect::PART || baseline {
+        lookup().filter(|_| x > crate::indirect::PART)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn indirect_record<T: Clone>(
+    buffer: &T,
+    offset: u64,
+    split: bool,
+    baseline: bool,
+    clamp: impl FnOnce() -> Option<(T, u64)>,
+) -> Option<(std::borrow::Cow<'_, T>, u64)> {
+    use std::borrow::Cow;
+    if split {
+        let (scratch, at) = clamp()?;
+        Some((Cow::Owned(scratch), at))
+    } else if baseline {
+        Some((Cow::Owned(buffer.clone()), offset))
+    } else {
+        Some((Cow::Borrowed(buffer), offset))
+    }
+}
+
+#[test]
+fn direct_split_lookup_only_when_x_can_require_it() {
+    for x in [0, 3600, 57_600, 65_535, 65_536, 115_200, u32::MAX] {
+        for base in [None, Some((4, 7))] {
+            for baseline in [false, true] {
+                let mut called = false;
+                let got = direct_split_base(x, baseline, || {
+                    called = true;
+                    base
+                });
+                assert_eq!(called, baseline || x > 65_535);
+                assert_eq!(got, base.filter(|_| x > 65_535));
+            }
+        }
+    }
+}
+
+#[test]
+fn indirect_record_keeps_source_or_owned_split_until_execution() {
+    use std::sync::Arc;
+    let src = Arc::new(1);
+    let scratch = Arc::new(2);
+    for baseline in [false, true] {
+        let (record, at) = indirect_record(&src, 4, false, baseline, || unreachable!()).unwrap();
+        assert_eq!(at, 4);
+        assert!(Arc::ptr_eq(&src, &record));
+        assert_eq!(Arc::strong_count(&src), 1 + usize::from(baseline));
+        drop(record);
+        assert_eq!(Arc::strong_count(&src), 1);
+        let (record, at) = indirect_record(&src, 4, true, baseline, || Some((scratch.clone(), 24))).unwrap();
+        assert_eq!(at, 24);
+        assert!(Arc::ptr_eq(&scratch, &record));
+        assert_eq!(Arc::strong_count(&scratch), 2);
+        drop(record);
+        assert_eq!(Arc::strong_count(&scratch), 1);
+        assert!(indirect_record(&src, 4, true, baseline, || None).is_none());
+    }
+}
+
+#[test]
+#[ignore = "requires D3D12 and the system shader compiler, no title"]
+fn restored_dispatch_block_executes_on_d3d12() {
+    use crate::{host, hostmem::Pool};
+    use std::mem::ManuallyDrop;
+    use windows::core::s;
+
+    const SOURCE: &str = r#"
+        cbuffer Block : register(b0) { uint4 words; };
+        RWStructuredBuffer<uint4> outputWords : register(u0);
+        [numthreads(1,1,1)] void main() {
+            outputWords[min(words.x + min(words.y, 1u), 11u)] = words;
+        }
+    "#;
+    const SIZE: u64 = 12 * 16;
+    let host = host::host().unwrap();
+    let code = host::compile(SOURCE, s!("main"), s!("cs_5_1")).unwrap();
+    let root = host::root_signature_from_params(&host.device, &[
+        host::root_param_constants(0, 4),
+        host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+    ]).unwrap();
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+        ..Default::default()
+    };
+    // SAFETY: the shader and signature stay alive throughout creation.
+    let pso: windows::core::Result<ID3D12PipelineState> = unsafe { host.device.CreateComputePipelineState(&desc) };
+    drop(ManuallyDrop::into_inner(desc.pRootSignature));
+    let pso = pso.unwrap();
+    let (src, ptr) = host.upload_buffer(Pool::Diagnostics, 12).unwrap();
+    let dst = host.uav_buffer(Pool::Diagnostics, SIZE).unwrap();
+    let back = host.read_back_buffer(Pool::Diagnostics, SIZE).unwrap();
+    let list = host.new_list().unwrap();
+    let l = &list.list;
+    let mut expected = Vec::<[u32; 4]>::new();
+    // SAFETY: resources outlive the fence. Each dispatch writes one
+    // disjoint uint4, and the UAV-to-copy transition orders all writes.
+    unsafe {
+        ptr.cast::<[u32; 3]>().write([1; 3]);
+        l.ResourceBarrier(&[host::transition(&dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        l.SetComputeRootSignature(&root);
+        l.SetPipelineState(&pso);
+        l.SetComputeRootUnorderedAccessView(1, dst.GetGPUVirtualAddress());
+        for indirect in [false, true] {
+            for baseline in [true, false] {
+                let (record, at) = indirect_record(&src, 0, false, baseline, || unreachable!()).unwrap();
+                let signature = command_signature(2, 12, baseline).unwrap();
+                let run = || {
+                    if indirect {
+                        l.ExecuteIndirect(signature.as_ref(), 1, record.as_ref(), at, None, 0);
+                    } else {
+                        l.Dispatch(1, 1, 1);
+                    }
+                };
+                let mut sent = Sent::default();
+                let i = expected.len() as u32;
+                sent.constants(&list, true, 0, &[i, 0, 9, 13]);
+                for base in [0, crate::indirect::PART] {
+                    if sent.write_group_base(0, 1, base, false) {
+                        l.SetComputeRoot32BitConstant(0, base, 1);
+                    }
+                    run();
+                    expected.push([i, base, 9, 13]);
+                }
+                l.SetComputeRoot32BitConstant(0, 0, 1);
+                sent.restored_group_base(0, 1, baseline);
+                sent.constants(&list, true, 0, &[i + 2, 0, 9, 13]);
+                run();
+                expected.push([i + 2, 0, 9, 13]);
+            }
+        }
+        l.ResourceBarrier(&[host::transition(&dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        l.CopyBufferRegion(&back, 0, &dst, 0, SIZE);
+    }
+    list.close();
+    host.execute(&[&list]);
+    let mut data = std::ptr::null_mut();
+    // SAFETY: twelve uint4 records in the completed, mapped readback.
+    unsafe {
+        back.Map(0, None, Some(&mut data)).unwrap();
+        let actual = data.cast::<[[u32; 4]; 12]>().read();
+        back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        assert_eq!(actual.as_slice(), expected.as_slice());
+    }
+    list.release();
+
+    // Measure just the ownership choice on a hot, real D3D12 resource.
+    use std::hint::black_box;
+    const N: usize = 50_000;
+    let mut samples = [[0u128; 7]; 2];
+    for run in 0..7 {
+        for index in [run % 2, 1 - run % 2] {
+            let time = std::time::Instant::now();
+            for _ in 0..N {
+                let record = indirect_record(black_box(&src), 0, false, black_box(index == 0), || unreachable!()).unwrap();
+                black_box(record.0.as_ref());
+            }
+            samples[index][run] = time.elapsed().as_nanos();
+        }
+    }
+    for (mode, mut ns) in ["baseline_021", "borrow"].into_iter().zip(samples) {
+        ns.sort_unstable();
+        println!("{mode}: 7 x {N}, median {:.2} ns per record, samples (ns) {ns:?}", ns[3] as f64 / N as f64);
+    }
+}
+
+// Option::zip evaluates both arguments, so every indirect draw, mesh
+// or exempt dispatch used to clone and release an unrelated compute
+// signature. Keep the original eager path for the reference run.
+#[inline]
+fn split_signature<T>(
+    base: Option<(u32, u32)>,
+    reference: bool,
+    lookup: impl FnOnce() -> Option<T>,
+) -> Option<((u32, u32), T)> {
+    if reference || base.is_some() {
+        base.zip(lookup())
+    } else {
+        None
+    }
+}
+
+#[test]
+fn split_signature_preserves_selection_and_skips_unused_lookups() {
+    for base in [None, Some((1, 7))] {
+        for available in [None, Some(99)] {
+            for reference in [false, true] {
+                let mut calls = 0;
+                let got = split_signature(base, reference, || {
+                    calls += 1;
+                    available
+                });
+                assert_eq!(got, base.zip(available));
+                assert_eq!(calls, usize::from(reference || base.is_some()));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires D3D12 for a real cached command signature"]
+fn split_signature_lookup_cost() {
+    use std::hint::black_box;
+
+    const N: u32 = 50_000;
+    const DISPATCH: u32 = 2;
+    let lookup = || host_signature(DISPATCH, crate::indirect::PART_BYTES as u32);
+    let _warm = lookup().unwrap();
+    let mut samples = [[0u128; 7]; 2];
+    for run in 0..7 {
+        for index in [run % 2, 1 - run % 2] {
+            let mut calls = 0;
+            let start = std::time::Instant::now();
+            for _ in 0..N {
+                let _ = black_box(split_signature(black_box(None), black_box(index == 0), || {
+                    calls += 1;
+                    lookup()
+                }));
+            }
+            samples[index][run] = start.elapsed().as_nanos();
+            assert_eq!(calls, if index == 0 { N } else { 0 });
+        }
+    }
+    for (mode, mut timings) in ["reference", "lazy"].into_iter().zip(samples) {
+        timings.sort_unstable();
+        println!("{mode}: 7 x {N}, median {:.2} ns per indirect, samples (ns) {timings:?}", timings[3] as f64 / f64::from(N));
+    }
+}
+
+// The four one-argument layouts decoded by list::execute_indirect.
+// Both kind and stride matter, including the two 12-byte signatures.
+fn packed_signature_slot(kind: u32, stride: u32) -> Option<usize> {
+    match (kind, stride) {
+        (0, 16) => Some(0),
+        (1, 20) => Some(1),
+        (2, 12) => Some(2),
+        (10, 12) => Some(3),
+        _ => None,
+    }
+}
+
+// HOST and host_signature_made's store share a single process-lifetime
+// device. Borrow its canonical signatures without a TLS search or COM
+// AddRef/Release on each indirect command. Never cache a creation failure.
+fn command_signature(
+    kind: u32,
+    stride: u32,
+    baseline: bool,
+) -> Option<std::borrow::Cow<'static, ID3D12CommandSignature>> {
+    use std::{borrow::Cow, sync::OnceLock};
+    static PACKED: [OnceLock<ID3D12CommandSignature>; 4] = [const { OnceLock::new() }; 4];
+    if !baseline && let Some(slot) = packed_signature_slot(kind, stride) {
+        let cell = &PACKED[slot];
+        if let Some(s) = cell.get() {
+            return Some(Cow::Borrowed(s));
+        }
+        let made = host_signature_made(kind, stride)?;
+        return Some(Cow::Borrowed(cell.get_or_init(|| made)));
+    }
+    host_signature(kind, stride).map(Cow::Owned)
+}
+
+#[test]
+fn packed_signatures_require_the_exact_kind_and_stride() {
+    let layouts = [(0, 16), (1, 20), (2, 12), (10, 12)];
+    for kind in [0, 1, 2, 3, 10, 105, u32::MAX] {
+        for stride in [0, 8, 12, 16, 20, 24, 32, u32::MAX] {
+            assert_eq!(packed_signature_slot(kind, stride), layouts.iter().position(|k| *k == (kind, stride)));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires D3D12 command signatures, no title"]
+fn packed_signature_identity_and_cost() {
+    use std::{borrow::Cow, hint::black_box};
+
+    // Exercise both initialization orders and a padded record. All
+    // references must resolve to the original device's single object.
+    for (kind, stride) in [(0, 16), (1, 20), (2, 12), (2, 16)] {
+        for first in [kind == 1, kind != 1] {
+            let a = command_signature(kind, stride, first).unwrap();
+            let b = command_signature(kind, stride, !first).unwrap();
+            assert_eq!(a.as_ref().as_raw(), b.as_ref().as_raw());
+            let packed = packed_signature_slot(kind, stride).is_some();
+            assert_eq!(matches!(a, Cow::Borrowed(_)), packed && !first);
+            assert_eq!(matches!(b, Cow::Borrowed(_)), packed && first);
+        }
+    }
+    // Mesh commands may be unsupported on this adapter.
+    if crate::host::host().unwrap().mesh_shaders() {
+        let a = host_signature(10, 12).unwrap();
+        let b = command_signature(10, 12, false).unwrap();
+        assert_eq!(a.as_raw(), b.as_ref().as_raw());
+        assert_ne!(a.as_raw(), host_signature(2, 12).unwrap().as_raw());
+    }
+    let draw = command_signature(0, 16, false).unwrap();
+    let other = std::thread::spawn(|| command_signature(0, 16, false).unwrap()).join().unwrap();
+    assert_eq!(draw.as_ref().as_raw(), other.as_ref().as_raw());
+
+    const N: usize = 50_000;
+    for (kind, stride) in [(0, 16), (2, 12)] {
+        let mut samples = [[0u128; 7]; 2];
+        for run in 0..7 {
+            for index in [run % 2, 1 - run % 2] {
+                let start = std::time::Instant::now();
+                for _ in 0..N {
+                    let s = command_signature(black_box(kind), black_box(stride), black_box(index == 0)).unwrap();
+                    black_box(s.as_ref());
+                }
+                samples[index][run] = start.elapsed().as_nanos();
+            }
+        }
+        for (mode, mut ns) in ["baseline_022", "packed"].into_iter().zip(samples) {
+            ns.sort_unstable();
+            println!("{mode}: kind={kind} stride={stride} 7 x {N}, median {:.2} ns per signature, samples (ns) {ns:?}", ns[3] as f64 / N as f64);
+        }
+    }
 }
 
 /// The host command signature for one argument of `kind` with records

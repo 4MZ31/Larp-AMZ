@@ -490,12 +490,20 @@ pub(crate) fn send(host: &crate::host::Host) {
             k.mapped = true;
             geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
-            maps.push(Op {
-                resource: e.resource.clone(),
-                tile: c * tiles,
-                tiles,
-                heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
-            });
+            // The one virtual chunk still has one user count and a single
+            // NULL unmap. All physical runs retire behind that same fence.
+            let mut tile = c * tiles;
+            for &(at, len) in k.tiles.ranges() {
+                let count = (len / TILE) as u32;
+                maps.push(Op {
+                    resource: e.resource.clone(),
+                    tile,
+                    tiles: count,
+                    heap: Some((k.tiles.heap().clone(), (at / TILE) as u32)),
+                });
+                tile += count;
+            }
+            debug_assert_eq!(tile, (c + 1) * tiles);
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }

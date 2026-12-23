@@ -1026,7 +1026,11 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+        let watch = crate::incident::deep().then(std::time::Instant::now);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = watch {
+            crate::incident::stage("descriptor_lock", t.elapsed());
+        }
         let (next, taken) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
@@ -1049,6 +1053,10 @@ impl HostHeap {
             }
         }
         let Some(first) = found else {
+            if crate::incident::enabled() {
+                let left = self.free.load(std::sync::atomic::Ordering::Relaxed);
+                crate::incident::emit("descriptor_miss", 0, 255, [n as u64, left as u64, self.dynamic as u64, 0, 0, 0]);
+            }
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1427,7 +1435,7 @@ impl HostHeap {
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
-    pub(crate) fn make_null(&self, index: u32) {
+    fn make_null_in(&self, index: u32, batch: Option<&mut super::drain::Batch>) {
         if self.sampler {
             self.null_sampler(index);
         } else {
@@ -1437,7 +1445,7 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, 0);
         if !self.held_by_lists(index) {
-            self.keep(index, None);
+            self.keep_in(index, None, batch);
         }
     }
 
@@ -1481,6 +1489,10 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.keep_in(index, resource, None);
+    }
+
+    fn keep_in(&self, index: u32, resource: Option<ID3D12Resource>, batch: Option<&mut super::drain::Batch>) {
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
@@ -1489,7 +1501,9 @@ impl HostHeap {
             let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
             // A running submission may still read the old resource through
             // this slot.
-            if let Some(old) = old {
+            if let Some(batch) = batch {
+                batch.replaced(old);
+            } else if let Some(old) = old {
                 crate::host::retire(old);
             }
         }
@@ -1634,7 +1648,7 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from(index, handle, by, true, None);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -1648,7 +1662,7 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.make_from(index, handle, by, false, None)
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -1666,7 +1680,9 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    pub(super) fn make_from(
+        &self, index: u32, handle: u64, by: By, again: bool, mut batch: Option<&mut super::drain::Batch>,
+    ) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -1694,23 +1710,25 @@ impl HostHeap {
             return None;
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
-        #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
-        // For a draw, the wait is timed only when another thread holds
-        // the lock.
-        #[cfg(feature = "diagnostics")]
-        let _made_guard = {
-            let free = if for_draw {
+        let _made_guard = if let Some(b) = batch.as_deref_mut() {
+            b.lock(stripe)
+        } else {
+            #[cfg(feature = "diagnostics")]
+            if for_draw {
                 drawstat::add(drawstat::LOOKED, 1);
-                stripe.try_lock().ok()
+                stripe.try_lock().ok().unwrap_or_else(|| {
+                    let _blocked = drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T);
+                    stripe.lock().unwrap_or_else(|e| e.into_inner())
+                })
             } else {
-                None
-            };
-            free.unwrap_or_else(|| {
-                let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
                 stripe.lock().unwrap_or_else(|e| e.into_inner())
-            })
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            stripe.lock().unwrap_or_else(|e| e.into_inner())
         };
+        if let Some(b) = batch.as_deref_mut() {
+            b.mark(0);
+        }
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
@@ -1723,6 +1741,9 @@ impl HostHeap {
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
         let current = if view.is_some() { key } else { 0 };
+        if let Some(b) = batch.as_deref_mut() {
+            b.mark(1);
+        }
         if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return view;
         }
@@ -1808,7 +1829,10 @@ impl HostHeap {
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
                 );
-                self.make_null(index);
+                if let Some(b) = batch.as_deref_mut() {
+                    b.mark(2);
+                }
+                self.make_null_in(index, batch);
                 self.note_buffer(index, None);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
@@ -1865,6 +1889,9 @@ impl HostHeap {
                 } else {
                     crate::texevents::not_shown(handle);
                 }
+            }
+            if let Some(b) = batch.as_deref_mut() {
+                b.mark(2);
             }
             self.note_buffer(index, Some(&view));
             // A view of a texture object that has no host copy yet waits
@@ -1983,7 +2010,7 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
-                self.keep(index, kept.flatten());
+                self.keep_in(index, kept.flatten(), batch);
             }
         }
         Some(view)

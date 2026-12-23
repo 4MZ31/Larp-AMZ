@@ -219,6 +219,7 @@ pub fn replay(mode: Mode) -> Result<()> {
         tick(&progress, phase, &mut last);
         std::thread::sleep(Duration::from_millis(10));
     }
+    super::report_shader_work();
     if mode == Mode::Verify {
         progress.report(if cancelled() { "cancelled" } else { "done" });
         Ok(())

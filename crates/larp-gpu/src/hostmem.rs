@@ -342,6 +342,21 @@ pub(crate) fn now() -> Account {
     Account { pools, free, streamed_free }
 }
 
+/// One feeder sample per half second, outside the buffer pool locks.
+/// These are live allocation bytes, not a residency or eviction query.
+pub(crate) fn sample_card() {
+    let account = now();
+    let bytes = |p: Pool| account.pools[p as usize][Place::Card as usize];
+    crate::incident::emit("card_live", 0, 255, [
+        bytes(Pool::Streamed), bytes(Pool::Textures), bytes(Pool::Copies),
+        bytes(Pool::FedHeap), bytes(Pool::Geometry), bytes(Pool::RayTracing),
+    ]);
+    crate::incident::emit("card_space", 0, 255, [
+        bytes(Pool::Bind), bytes(Pool::AliasPool), bytes(Pool::FrameGen), account.streamed_free,
+        account.free[Place::Card as usize], account.total(Place::Card),
+    ]);
+}
+
 /// The title's write-combined heap's allocator object, 0 until named
 /// ([`title_wc_heap`]).
 static TITLE_WC_HEAP: AtomicU64 = AtomicU64::new(0);

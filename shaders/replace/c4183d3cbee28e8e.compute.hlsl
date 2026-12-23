@@ -43,11 +43,10 @@
 //   mask words (each round a lane takes one bit or, its word spent, moves to the next word; four moves
 //   end it), so the test is "every pixel inside the target is in the loop and its sequence has, at
 //   this round, the element lane 0's has" (all inside lanes in the loop makes lane 0, always inside,
-//   the first). Here: one barrier (A) publishes lane 0's mask words; each thread walks its own sequence
-//   beside lane 0's and ANDs a bit per round (1: same element) into five group words (rounds 0-131: 128
-//   bits and 4 word moves at most); a thread inside the target not in the loop ANDs zeros, one outside
-//   ANDs nothing. A second barrier (B) and the five words say, per round, whether the round is
-//   "uniform". No barrier in the loop.
+//   the first). Barrier A publishes lane 0's mask and its own sequence of matching rounds. Threads
+//   inside the target with different masks walk their sequences beside lane 0's. Each host wave ANDs
+//   its contributions before merging them into the five group words (128 bits and 4 word moves at
+//   most). A thread inside but not live contributes zeros. Barrier B publishes the uniform rounds.
 // - 0x1eb4-0x1f44 (in the loop): ds_swizzle of the pixel's position v16-v18 from quad lanes 0, 1, 2:
 //   the console makes position + (lane 1 - lane 0) and position + (lane 2 - lane 0), for the decal's
 //   tangent frame. The position is fixed before the loop: it is published at barrier A and the two
@@ -282,6 +281,51 @@ float3 quad_view(uint j, float3 own) { return (lane_flags[j] & HAS_VIEW) != 0u ?
 float3 quad_turned(uint j, float3 own) { return (lane_flags[j] & LIVE) != 0u ? lane_turned[j] : own; }
 
 uint word_of(uint4 m, uint w) { return w == 3u ? m.w : w == 2u ? m.z : w == 1u ? m.y : m.x; }
+
+// Each set bit takes a round and each word takes another to advance, including the last.
+uint round_count(uint4 masks)
+{
+    uint4 n = countbits(masks);
+    return n.x + n.y + n.z + n.w + 4u;
+}
+
+// Only thread 0, always inside the target. Its own sequence matches until it ends.
+void seed_rounds(bool live, uint4 masks)
+{
+    lane0_mask[0] = masks.x; lane0_mask[1] = masks.y; lane0_mask[2] = masks.z; lane0_mask[3] = masks.w;
+    uint n = live ? round_count(masks) : 0u;
+    [unroll] for (uint i = 0u; i < 5u; i++) {
+        uint take = min(n, 32u);
+        uniform_round[i] = take == 32u ? 0xffffffffu : (1u << (take & 31u)) - 1u;
+        n -= take;
+    }
+}
+
+// No mapping between SV_GroupIndex and host wave lanes is assumed. The seed already accounts
+// for all live threads with the same mask. The first exhausted sequence rules out every
+// subsequent round in its wave. A pixel inside but not live has a sequence of length zero.
+void intersect_rounds(bool inside, bool live, uint4 masks)
+{
+    if (!inside || (lane_flags[0] & LIVE) == 0u) return;
+    uint4 m0 = uint4(lane0_mask[0], lane0_mask[1], lane0_mask[2], lane0_mask[3]);
+    if (live && all(masks == m0)) return;
+    uint wt = 0u, bt = masks.x, wz = 0u, bz = m0.x;
+    uint n = round_count(m0);
+    uint end = min(n, WaveActiveMin(live ? round_count(masks) : 0u));
+    [loop] for (uint i = 0u; i * 32u < n; i++) {
+        uint bits_word = 0u;
+        uint stop = min(end, (i + 1u) * 32u);
+        [loop] for (uint r = i * 32u; r < stop; r++) {
+            if ((wt << 5u) + firstbitlow(bt) == (wz << 5u) + firstbitlow(bz)) bits_word |= 1u << (r & 31u);
+            wt += uint(bt == 0u);
+            wz += uint(bz == 0u);
+            bt = bt != 0u ? bt & (bt - 1u) : word_of(masks, wt);
+            bz = bz != 0u ? bz & (bz - 1u) : word_of(m0, wz);
+        }
+        uint common = WaveActiveBitAnd(bits_word);
+        if (WaveIsFirstLane()) InterlockedAnd(uniform_round[i], common);
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------
 // The decal loop.
@@ -846,8 +890,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     lane_pos[t] = p.pos;
     lane_view[t] = view_vec;
     lane_flags[t] = (has_pos ? HAS_POS : 0u) | (has_view ? HAS_VIEW : 0u) | (live ? LIVE : 0u);
-    if (t == 0u) { lane0_mask[0] = masks.x; lane0_mask[1] = masks.y; lane0_mask[2] = masks.z; lane0_mask[3] = masks.w; }
-    if (t < 5u) uniform_round[t] = 0xffffffffu;
+    if (t == 0u) seed_rounds(live, masks);
     GroupMemoryBarrierWithGroupSync();
 
     p.quad = t & ~3u;
@@ -861,21 +904,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         p.qdx = qdx; p.qdy = qdy;
     }
     // 0x1c30-0x1c78 for every round: this lane's element against lane 0's.
-    if (inside) {
-        uint bits_word = 0u, next = 0u;
-        if (live && (lane_flags[0] & LIVE) != 0u) {
-            uint4 m0 = uint4(lane0_mask[0], lane0_mask[1], lane0_mask[2], lane0_mask[3]);
-            uint wt = 0u, bt = masks.x, wz = 0u, bz = m0.x;
-            [loop] for (uint r = 0u; r < 132u; r++) {
-                if (wt > 3u || wz > 3u) break;
-                if ((wt << 5u) + firstbitlow(bt) == (wz << 5u) + firstbitlow(bz)) bits_word |= 1u << (r & 31u);
-                if (bt != 0u) bt &= bt - 1u; else { wt++; bt = word_of(masks, wt); }
-                if (bz != 0u) bz &= bz - 1u; else { wz++; bz = word_of(m0, wz); }
-                if ((r & 31u) == 31u) { InterlockedAnd(uniform_round[r >> 5u], bits_word); bits_word = 0u; next = (r >> 5u) + 1u; }
-            }
-        }
-        [loop] for (; next < 5u; next++) { InterlockedAnd(uniform_round[next], bits_word); bits_word = 0u; }
-    }
+    intersect_rounds(inside, live, masks);
     // Barrier B: the round words.
     GroupMemoryBarrierWithGroupSync();
 

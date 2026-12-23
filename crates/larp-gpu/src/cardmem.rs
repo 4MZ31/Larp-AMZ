@@ -28,7 +28,7 @@
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
 //!   free space of the layer's heaps);
 //! - what can be placed in the PC's memory instead is placed there
-//!   ([`may_place`], asked when a copy is made);
+//!   ([`reserve_copy`], asked when a copy is made);
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
@@ -41,7 +41,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -145,45 +145,177 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    /// Outstanding requests survive a refresh. Only completed copies are
+    /// replaced by the next DXGI sample. D3D12MA accounts its own growth.
+    pending_copies: u64,
+    pending_mips: u64,
+    copied: u64,
+    pause_mips: bool,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+const EMPTY: Look = Look {
+    frame: 0, at: None, figures: None, heaps: 0, pending_copies: 0, pending_mips: 0, copied: 0,
+    pause_mips: false,
+};
+static LOOK: Mutex<Look> = Mutex::new(EMPTY);
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none,
-/// or no host is made yet (the frame line's telemetry asks too, and must
-/// not make one).
-fn look() -> (Option<Figures>, u64) {
+// Only governs optional placement by storage workers. Never withhold the
+// upload or the drain's first-use allocation. A falling target or growing
+// usage can consume another block before our next sample. Allow at most
+// one additional block for that burst, and require the whole cushion to
+// come back before resuming. Transient worker claims are checked separately.
+fn pause_mips(previous: Option<Figures>, now: Figures, paused: bool) -> bool {
+    let room = |f: Figures| f.target().saturating_sub(f.used);
+    let available = room(now);
+    let block = crate::texheap::BLOCK;
+    let cushion = block.min(now.budget / 128);
+    let loss = previous.map_or(0, |f| room(f).saturating_sub(available));
+    available < block + if paused { cushion } else { loss.min(cushion) }
+}
+
+// Negative hint only. Re-check the snapshot on expiry even during a load.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn mip_paused() -> bool {
+    PAUSED.load(Relaxed) && look().pause_mips
+}
+
+// While growth is paused, spend at most half the observed free space of
+// the dedicated small pool, capped at half a block per sample. This is
+// only an admission limit. The allocator checks actual availability
+// without growing, and required placements never consult this gate.
+const SMALL_MAX: u64 = 64 << 10;
+const PROBES: u32 = 4;
+
+#[derive(Default)]
+struct Holes {
+    sample: Option<Instant>,
+    remaining: u64,
+    pending: u32,
+    misses: u32,
+}
+
+impl Holes {
+    fn take(&mut self, now: Instant, free: impl FnOnce() -> u64) -> bool {
+        if self.sample != Some(now) {
+            // An old worker may have been descheduled after reading the
+            // clock. Never re-open a spent allowance, or double-count an
+            // allocation that hasn't returned yet.
+            if self.pending != 0 || self.sample.is_some_and(|t| t > now) {
+                return false;
+            }
+            self.sample = Some(now);
+            self.remaining = free().min(crate::texheap::BLOCK) / 2;
+            self.misses = 0;
+        }
+        if self.remaining < SMALL_MAX || self.pending + self.misses >= PROBES {
+            return false;
+        }
+        self.pending += 1;
+        self.remaining -= SMALL_MAX;
+        true
+    }
+
+    fn finish(&mut self, bytes: Option<u64>) {
+        self.pending -= 1;
+        if let Some(size) = bytes {
+            self.remaining += SMALL_MAX.saturating_sub(size);
+        } else {
+            self.misses += 1;
+        }
+    }
+}
+
+static HOLES: Mutex<Holes> = Mutex::new(Holes { sample: None, remaining: 0, pending: 0, misses: 0 });
+
+pub(crate) struct SmallMip(Option<u64>);
+
+impl SmallMip {
+    pub(crate) fn placed(mut self, bytes: u64) {
+        self.0 = Some(bytes);
+    }
+}
+
+impl Drop for SmallMip {
+    fn drop(&mut self) {
+        // No pool inspection can start while this claim is pending.
+        HOLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finish(self.0);
+    }
+}
+
+impl Look {
+    // Keep a full block of headroom after outstanding worker and copy
+    // reservations. Only pause_mips on native Radeon opens this path.
+    fn small_sample(&self, frame: u64, now: Instant) -> Option<(Instant, u64)> {
+        let f = self.figures?;
+        let sample = self.at?;
+        if !self.pause_mips || self.frame != frame || now.checked_duration_since(sample)? >= HELD {
+            return None;
+        }
+        let used = self.projected(f, self.heaps).saturating_add(self.pending_mips);
+        let spare = f.budget.checked_sub(used)?.checked_sub(crate::texheap::BLOCK)?;
+        Some((sample, self.heaps.saturating_add(spare)))
+    }
+}
+
+pub(crate) fn try_small_mip() -> Option<SmallMip> {
+    let (sample, limit) = LOOK.try_lock().ok()?.small_sample(crate::frame::current(), Instant::now())?;
+    // Separate worker-only lock. A busy sample or full pool just defers.
+    // Recheck heap growth once, outside LOOK, before sharing this sample.
+    let mut holes = HOLES.try_lock().ok()?;
+    holes.take(sample, || match crate::texheap::bytes() {
+        Some([current, _]) if current <= limit => crate::texheap::small_free(),
+        _ => 0,
+    }).then(|| SmallMip(None))
+}
+
+/// Update the snapshot and check admission under the same lock. No lock is
+/// held over creation, placement, mapping, or waiting on another producer.
+fn look() -> std::sync::MutexGuard<'static, Look> {
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
+        return l;
     };
     let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return l;
     }
     let asked = ASKED.load(Relaxed);
+    // Sample heap bytes first. Growth racing the DXGI read can briefly
+    // count twice, never disappear between the two baselines.
+    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let previous = l.figures;
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
     });
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    static NATIVE_AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    l.pause_mips = l.figures.is_some_and(|f| {
+        *NATIVE_AMD.get_or_init(|| host.is_amd() && !crate::host::on_wine())
+            && !crate::incident::reference()
+            && pause_mips(previous, f, l.pause_mips)
+    });
+    PAUSED.store(l.pause_mips, Relaxed);
+    if crate::incident::enabled() && let Some(f) = l.figures {
+        crate::incident::emit("mip_budget", 0, 255, [
+            f.budget, f.used, f.target(), l.pending_mips, l.pending_copies, u64::from(l.pause_mips),
+        ]);
+    }
+    l.copied = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    l
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    look().figures
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -230,28 +362,232 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
-pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+impl Look {
+    fn projected(&self, f: Figures, heaps: u64) -> u64 {
+        f.used.saturating_add(heaps.saturating_sub(self.heaps))
+            .saturating_add(self.pending_copies)
+            .saturating_add(self.copied)
+    }
+
+    fn admit(&mut self, kind: Request, bytes: u64, heaps: u64) -> bool {
+        if self.pause_mips && matches!(kind, Request::Mip) {
+            return false;
+        }
+        if let Some(f) = self.figures {
+            let limit = match kind {
+                Request::Copy => f.budget / 10 * 8,
+                Request::Mip => f.target(),
+            };
+            let used = self.projected(f, heaps).saturating_add(self.pending_mips);
+            if bytes > limit.saturating_sub(used) {
+                return false;
+            }
+        }
+        let pending = self.pending(kind);
+        let Some(total) = pending.checked_add(bytes) else { return false };
+        *pending = total;
+        true
+    }
+
+    fn pending(&mut self, kind: Request) -> &mut u64 {
+        match kind {
+            Request::Copy => &mut self.pending_copies,
+            Request::Mip => &mut self.pending_mips,
+        }
+    }
+
+    fn finish(&mut self, kind: Request, bytes: u64, committed: bool) {
+        *self.pending(kind) -= bytes;
+        if committed && matches!(kind, Request::Copy) {
+            self.copied = self.copied.saturating_add(bytes);
+        }
+    }
 }
 
-/// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
-pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+/// This hint is also asked inside an admitted placement. Do not charge a
+/// speculative block twice. Required placements can still grow on demand.
+pub(crate) fn may_grow(bytes: u64) -> bool {
+    let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let l = look();
+    let Some(f) = l.figures else { return true };
+    bytes <= f.target().saturating_sub(l.projected(f, heaps))
+}
+
+#[derive(Clone, Copy)]
+enum Request {
+    Copy,
+    Mip,
+}
+
+/// A claim on the layer's headroom, not a DXGI residency reservation.
+/// On a failed request (or another thread winning) the entire claim goes
+/// back. Successful texture growth is measured directly by D3D12MA.
+pub(crate) struct Reservation {
+    kind: Request,
+    bytes: u64,
+    committed: bool,
+}
+
+impl Reservation {
+    pub(crate) fn commit_copy(mut self) {
+        self.committed = true;
     }
-    may
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        l.finish(self.kind, self.bytes, self.committed);
+    }
+}
+
+fn reserve(kind: Request, bytes: u64) -> Option<Reservation> {
+    let mut l = look();
+    let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    if !l.admit(kind, bytes, heaps) {
+        return None;
+    }
+    Some(Reservation { kind, bytes, committed: false })
+}
+
+/// Leave a fifth for the world's textures and targets. Account committed
+/// buffers on the same 64 KiB boundary as hostmem.
+pub(crate) fn reserve_copy(bytes: u64) -> Option<Reservation> {
+    reserve(Request::Copy, bytes.max(1).checked_next_multiple_of(64 << 10)?)
+}
+
+/// A speculative texture may need a new pool block or, if larger, its own heap.
+pub(crate) fn reserve_mip(bytes: u64) -> Option<Reservation> {
+    if bytes == u64::MAX || bytes == 0 {
+        return None;
+    }
+    reserve(Request::Mip, bytes.max(crate::texheap::BLOCK))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn small_mip_holes_require_a_fresh_paused_sample_and_account_other_claims() {
+        let now = Instant::now();
+        let budget = 2048 * MIB;
+        let f = Figures { budget, system: budget, used: budget - crate::texheap::BLOCK - MIB };
+        let mut l = Look { figures: Some(f), at: Some(now), heaps: 256 * MIB, ..EMPTY };
+        assert_eq!(l.small_sample(0, now), None);
+        l.pause_mips = true;
+        assert_eq!(l.small_sample(1, now), None);
+        assert_eq!(l.small_sample(0, now + HELD), None);
+        assert_eq!(l.small_sample(0, now), Some((now, l.heaps + MIB)));
+        l.pending_copies = MIB;
+        assert_eq!(l.small_sample(0, now), Some((now, l.heaps)));
+        l.pending_mips = 1;
+        assert_eq!(l.small_sample(0, now), None);
+        l.pending_mips = 0;
+        l.copied = u64::MAX;
+        assert_eq!(l.small_sample(0, now), None);
+    }
+
+    #[test]
+    fn small_mip_holes_bound_concurrency_and_preserve_demand_space() {
+        let mut h = Holes::default();
+        let start = Instant::now();
+        let next = start + HELD;
+        for _ in 0..PROBES {
+            assert!(h.take(start, || u64::MAX));
+        }
+        assert_eq!(h.remaining, crate::texheap::BLOCK / 2 - u64::from(PROBES) * SMALL_MAX);
+        assert!(!h.take(start, || unreachable!()));
+        assert!(!h.take(next, || unreachable!()));
+        for _ in 0..PROBES {
+            h.finish(None);
+        }
+        assert!(!h.take(start, || unreachable!()));
+        assert!(h.take(next, || 2 * SMALL_MAX));
+        h.finish(Some(4096));
+        assert_eq!(h.remaining, SMALL_MAX - 4096);
+        assert!(!h.take(start, || unreachable!()));
+        assert!(!h.take(next, || unreachable!()));
+        assert!(!h.take(next + HELD, || 0));
+        assert!(!h.take(next + HELD, || unreachable!()));
+    }
+
+    #[test]
+    fn speculative_pressure_hysteresis_is_bounded_and_only_gates_mips() {
+        for size in [2, 8, 24] {
+            let budget = size * 1024 * MIB;
+            let mut f = Figures { budget, system: budget, used: 0 };
+            let block = crate::texheap::BLOCK;
+            let exit = block + block.min(budget / 128);
+            f.used = f.target() - exit;
+            let mut near = f;
+            near.used += 1;
+            assert!(!pause_mips(None, near, false));
+            assert!(pause_mips(Some(f), near, true));
+            assert!(!pause_mips(Some(near), f, true));
+            let mut falling = f;
+            falling.used = f.target() - block;
+            assert!(pause_mips(Some(f), falling, false));
+            let mut reduced = f;
+            reduced.budget -= block;
+            assert!(pause_mips(Some(f), reduced, false));
+            f.used = f.target() + 1;
+            assert!(pause_mips(None, f, false));
+        }
+        let mut l = Look { pause_mips: true, ..EMPTY };
+        assert!(!l.admit(Request::Mip, crate::texheap::BLOCK, 0));
+        assert_eq!(l.pending_mips, 0);
+        assert!(l.admit(Request::Copy, 1, 0));
+    }
+
+    #[test]
+    fn concurrent_mip_workers_cannot_spend_the_same_headroom() {
+        let f = Figures { budget: 2048 * MIB, system: 2048 * MIB, used: 1664 * MIB };
+        assert_eq!(f.target() - f.used, 128 * MIB);
+        let state = Mutex::new(Look { figures: Some(f), ..EMPTY });
+        let barrier = std::sync::Barrier::new(12);
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(|| {
+                    barrier.wait();
+                    state.lock().unwrap().admit(Request::Mip, crate::texheap::BLOCK, 0);
+                });
+            }
+        });
+        let mut l = state.into_inner().unwrap();
+        assert_eq!(l.pending_mips, 128 * MIB);
+        l.finish(Request::Mip, crate::texheap::BLOCK, false);
+        assert!(!l.admit(Request::Mip, 65 * MIB, 0));
+        assert!(l.admit(Request::Mip, crate::texheap::BLOCK, 0));
+    }
+
+    #[test]
+    fn pending_copies_survive_refresh_and_failures_return_the_claim() {
+        let f = Figures { budget: 2000 * MIB, system: 2000 * MIB, used: 1500 * MIB };
+        let mut l = Look { figures: Some(f), ..EMPTY };
+        assert!(l.admit(Request::Copy, 100 * MIB, 0));
+        l.copied = 0; // A DXGI sample while creation is in flight.
+        assert!(!l.admit(Request::Copy, 1, 0));
+        assert!(!l.admit(Request::Mip, 145 * MIB, 0));
+        l.finish(Request::Copy, 100 * MIB, false);
+        assert!(l.admit(Request::Copy, 36 * MIB, 64 * MIB));
+        l.finish(Request::Copy, 36 * MIB, true);
+        assert_eq!(l.pending_copies, 0);
+        assert_eq!(l.copied, 36 * MIB);
+        assert!(!l.admit(Request::Copy, 1, 64 * MIB));
+        assert!(l.admit(Request::Mip, 144 * MIB, 64 * MIB));
+    }
+
+    #[test]
+    fn missing_budget_keeps_fallback_and_invalid_sizes_wrap_nothing() {
+        let mut l = EMPTY;
+        assert!(l.admit(Request::Mip, crate::texheap::BLOCK, 0));
+        assert!(!l.admit(Request::Mip, u64::MAX, 0));
+        assert!(reserve_mip(0).is_none());
+        assert!(reserve_mip(u64::MAX).is_none());
+        assert!(reserve_copy(u64::MAX).is_none());
+    }
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -280,9 +616,6 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;

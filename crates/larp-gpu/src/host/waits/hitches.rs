@@ -308,6 +308,12 @@ impl History {
         }
     }
 
+    // A snapshot taken by the writer may hide a meter sample. The next
+    // successful sample only rebases totals spanning multiple frames.
+    fn consecutive(&mut self, seq: u64) -> bool {
+        std::mem::replace(&mut self.seq, seq).wrapping_add(1) == seq
+    }
+
     fn observe(&mut self, mut row: Row) {
         let band = usize::from(row.interval >= SLOW_US) + usize::from(row.interval >= LIMIT_US);
         self.pending.bands[band].add(&row);
@@ -356,9 +362,23 @@ pub(crate) fn presented(now: Instant, elapsed: Duration) {
     let inside = ENTRY.take().map(|start| {
         now.saturating_duration_since(start).min(elapsed).as_micros() as u64
     });
+    // Keep the ordinal aligned with Meter::frame_at even while the worker
+    // owns the history. MAX denotes unknown per-frame work on that interval.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let interval_only = || {
+        if crate::incident::enabled() && !elapsed.is_zero() {
+            let (started, done) = crate::host::submissions();
+            crate::incident::emit("frame", 0, 255, [elapsed.as_micros() as u64, seq, u64::MAX, u64::MAX, started, done]);
+        }
+    };
     // Both calls normally run on the serialized presenter. Never wait for
     // profiling state if another presenter is active.
-    let Ok(mut h) = HISTORY.get_or_init(|| Mutex::new(History::new())).try_lock() else { return };
+    let Ok(mut h) = HISTORY.get_or_init(|| Mutex::new(History::new())).try_lock() else {
+        TIMES.take();
+        interval_only();
+        return;
+    };
     let work = Work::read();
     let delta = work.delta_us(std::mem::replace(&mut h.last, work));
     let totals = crate::host::transfers::totals();
@@ -379,17 +399,25 @@ pub(crate) fn presented(now: Instant, elapsed: Duration) {
     let dispatches = crate::draw::dispatched();
     let draws = draws.wrapping_sub(std::mem::replace(&mut h.draws, draws));
     let dispatches = dispatches.wrapping_sub(std::mem::replace(&mut h.dispatches, dispatches));
-    h.seq += 1;
-    if elapsed.is_zero() {
+    if !h.consecutive(seq) || elapsed.is_zero() {
+        interval_only();
         h.before.clear();
         h.remaining = 0;
         return;
     }
-    let seq = h.seq;
     let interval = elapsed.as_micros() as u64;
     let trigger_unix_us = (interval >= SLOW_US).then(|| {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64
     });
+    if crate::incident::enabled() {
+        let (started, done) = crate::host::submissions();
+        crate::incident::emit("frame", 0, 255, [interval, seq, draws, dispatches, started, done]);
+        crate::incident::emit("frame_work", 0, 255, [inside.unwrap_or(u64::MAX),
+            presenter.map_or(u64::MAX, |p| p.prepare.as_micros() as u64),
+            delta.uploads, delta.mip_record, delta.capacity, delta.graphics]);
+        crate::incident::emit("frame_transfer", 0, 255,
+            [volume[0], volume[1], volume[2], allocations[0], allocations[1], heap_bytes]);
+    }
     h.observe(Row {
         seq, frame: crate::frame::current(), interval, inside, draws, dispatches,
         work: delta, presenter, volume, trigger_unix_us, allocations, heap_bytes, local_heap_us, concurrent_calls,
@@ -404,6 +432,17 @@ pub(super) fn take() -> Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_missing_snapshot_only_invalidates_the_next_delta() {
+        let mut h = History::new();
+        assert!(h.consecutive(1));
+        assert!(h.consecutive(2));
+        // The worker had the lock at 3. Frame 4 must not include frame 3.
+        assert!(!h.consecutive(4));
+        assert!(h.consecutive(5));
+        assert_eq!(h.seq, 5);
+    }
 
     #[test]
     fn ordinary_intervals_survive_reports_and_context_does_not_double_count() {

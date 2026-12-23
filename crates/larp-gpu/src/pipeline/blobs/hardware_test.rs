@@ -266,6 +266,19 @@ fn native_windows_compute_blob_dispatch() {
     eprintln!(
         "Cold and warm readbacks: all {WORDS} words matched (1, 4, …, 190); warm PSO accepted the disk blob"
     );
+    if desc.VendorId == 0x1002 && entry.metadata().unwrap().len() <= 1024 {
+        let scoped = store.entries.as_deref().unwrap();
+        assert_eq!(super::small::prepare::build(scoped), 1);
+        store.small.load(scoped);
+        assert!(store.on_disk(&name));
+        let hits = super::PACK_HITS.load(std::sync::atomic::Ordering::Relaxed);
+        let (packed, attempts) = compute_pipeline(&device, &root, &code, &store, &name);
+        assert_eq!(attempts, [true]);
+        assert!(super::PACK_HITS.load(std::sync::atomic::Ordering::Relaxed) > hits);
+        assert_eq!(dispatch(&device, &root, &packed, &output()), expected);
+        std::fs::remove_file(scoped.join(super::small::FILE)).unwrap();
+        eprintln!("In-memory PSO accepted, all {WORDS} words matched");
+    }
 
     std::fs::remove_file(&entry).unwrap();
     std::fs::remove_dir(entry.parent().unwrap()).unwrap();

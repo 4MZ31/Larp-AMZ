@@ -194,6 +194,11 @@ fn make() -> Option<ID3D12Heap> {
         });
         return None;
     };
+    // These are the same title UAVs as the committed fallback. Placed
+    // resources inherit priority from their heap, never tag them individually.
+    if crate::shadow::probe_priorities() {
+        crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
+    }
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(

@@ -381,6 +381,9 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// Immutable shader-visible SRVs for this twin, retained by every list
+    /// using it. One descriptor per mip and slice, built on first draw.
+    pub(crate) views: std::sync::OnceLock<windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap>,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -453,7 +456,7 @@ pub(crate) fn twin_plane_resource<'a>(
 /// access only. A format with a stencil plane gets a twin for its depth
 /// plane too, R16 for the console's 16-bit depth-stencil formats and R32
 /// otherwise. Without a twin such views stay null.
-fn twin_texture(
+pub(crate) fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
 ) -> Option<std::sync::Arc<Twin>> {
@@ -584,6 +587,7 @@ fn twin_texture(
         through,
         through_rows,
         plane,
+        views: Default::default(),
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
@@ -1180,6 +1184,61 @@ struct Layouts {
     each: Vec<u32>,
 }
 
+impl Layouts {
+    /// Ordered, validated input from the recording path. Switch to a
+    /// per-subresource vector only for divergent transitions.
+    fn apply(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+        if sub == crate::barriers::WHOLE {
+            self.all = layout;
+            self.each.clear();
+            return;
+        }
+        if self.each.is_empty() {
+            if self.all == layout {
+                return;
+            }
+            self.each.resize(shape.into_iter().product::<u32>() as usize, self.all);
+        }
+        Self::spans(shape, sub, |span| self.each[span].fill(layout));
+        if self.each.iter().all(|&l| l == layout) {
+            self.all = layout;
+            self.each.clear();
+        }
+    }
+
+    fn spans([mips, slices, planes]: [u32; 3], sub: [u32; 6], mut visit: impl FnMut(std::ops::Range<usize>)) {
+        if sub == crate::barriers::WHOLE {
+            visit(0..(mips * slices * planes) as usize);
+        } else if sub[1] == 0 {
+            visit(sub[0] as usize..sub[0] as usize + 1);
+        } else {
+            for plane in sub[4]..sub[4] + sub[5] {
+                for slice in sub[2]..sub[2] + sub[3] {
+                    let start = (sub[0] + (slice + plane * slices) * mips) as usize;
+                    visit(start..start + sub[1] as usize);
+                }
+            }
+        }
+    }
+
+    fn ranges(&self, [mips, slices, _]: [u32; 3]) -> Vec<([u32; 6], u32)> {
+        if self.each.is_empty() {
+            return vec![(crate::barriers::WHOLE, self.all)];
+        }
+        // Coalesce only contiguous mips in the same plane and array slice.
+        let mut ranges = Vec::new();
+        for (i, chain) in self.each.chunks_exact(mips as usize).enumerate() {
+            let mut mip = 0;
+            for run in chain.chunk_by(|a, b| a == b) {
+                let count = run.len() as u32;
+                ranges.push(([mip, count, i as u32 % slices, 1, i as u32 / slices, 1], run[0]));
+                mip += count;
+            }
+        }
+        ranges
+    }
+}
+
 /// What a title texture has on the host: its host copy and, for a depth
 /// texture shaders also write, the colour twin.
 pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
@@ -1561,7 +1620,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts, _)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts, _)) = host_texture(
+            &r.desc, layout, clear, Some(&r.host.casts), at, crate::texheap::Policy::Normal,
+        ) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1873,7 +1934,7 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+    pub(crate) fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -1908,7 +1969,7 @@ impl HostTexture {
     /// (`crate::mips`): the handle's own texture, which rests in `rest`
     /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
     /// handle's texture (`crate::texevents`), not here.
-    fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
+    pub(crate) fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let mut own = HostTexture::own(texture, rest);
         HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
@@ -1924,49 +1985,32 @@ impl HostTexture {
 
     /// The layout each of its subresources has after the lists submitted
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
-    /// texture, or each subresource by its index.
+    /// texture if uniform, otherwise contiguous runs of equal mip layouts.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if layouts.each.is_empty() {
-            vec![(crate::barriers::WHOLE, layouts.all)]
-        } else {
-            layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
-        }
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).ranges(self.shape)
     }
 
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
-        let [mips, slices, planes] = self.shape;
-        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if sub[1] == 0 && sub[0] == u32::MAX {
-            layouts.all = layout;
-            layouts.each.clear();
-            return;
-        }
-        if layouts.each.is_empty() {
-            if layouts.all == layout {
-                return;
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).apply(self.shape, sub, layout);
+    }
+
+    pub(crate) fn trace_layout(&self, submission: u64, queue: usize, list: u64, sub: [u32; 6], before: u32, after: u32) {
+        use windows::core::Interface;
+        let [mips, slices, _] = self.shape;
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        Layouts::spans(self.shape, sub, |span| {
+            for i in span {
+                let tracked = layouts.each.get(i).copied().unwrap_or(layouts.all);
+                let index = i as u32;
+                let mismatch = before != crate::barriers::LAYOUT_UNDEFINED && before != tracked;
+                tracing::trace!(target: "larp_gpu::barriers", submission, queue, list,
+                    texture = ?self.texture.as_raw(), index, mip = index % mips,
+                    slice = index / mips % slices, plane = index / mips / slices,
+                    tracked, before, after, mismatch, "submitted texture layout");
             }
-            layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
-        }
-        if sub[1] == 0 {
-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
-                *l = layout;
-            }
-        } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                    }
-                }
-            }
-        }
-        if layouts.each.iter().all(|&l| l == layout) {
-            layouts.all = layout;
-            layouts.each.clear();
-        }
+        });
     }
 
     /// Its mips, array slices and planes.
@@ -2200,6 +2244,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
+    policy: crate::texheap::Policy,
 ) -> Option<(
     windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     Box<[u32]>,
@@ -2254,7 +2299,7 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let (texture, placement) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        let (texture, placement) = crate::texheap::texture(host, (&raw const d).cast(), state, policy)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
         return Some((texture, Box::default(), Some(placement)));
@@ -2796,7 +2841,7 @@ pub(crate) extern "system" fn create_at_address(
 fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
     // SAFETY: 56 bytes in the description's layout.
     let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
-    let (texture, rest) = match crate::mips::object_asked(handle, &words, layout) {
+    let host = match crate::mips::object_asked(handle, &words, layout) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
                 // SAFETY: the title's out pointer.
@@ -2805,7 +2850,7 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
             return S_OK;
         }
         crate::mips::AtHandle::Refused => return E_OUTOFMEMORY,
-        crate::mips::AtHandle::Loaded(texture, rest) => (texture, rest),
+        crate::mips::AtHandle::Loaded(host) => host,
     };
     const COMMON: u32 = 0;
     const DEFAULT: HeapProperties = HeapProperties {
@@ -2816,7 +2861,6 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
         visible_nodes: 1,
     };
     let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
-    let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
     *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
@@ -2977,12 +3021,16 @@ pub(crate) enum ObjectAt {
 
 /// `desc` (resource description words, of a texture of `mips` levels)
 /// with its levels from `first` on as the whole texture: width and height
-/// halved `first` times (at least 1), `first` fewer levels.
+/// halved `first` times (at least 1), as is volume depth but never the
+/// number of array slices. Retained mips must match across promotions.
 pub(crate) fn placed_desc_from(desc: &[u32; 14], first: u32, mips: u32) -> [u32; 14] {
     // SAFETY: 56 bytes in the description's layout.
     let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     d.width = (d.width >> first.min(63)).max(1);
     d.height = (d.height >> first.min(31)).max(1);
+    if d.dimension == TEXTURE_3D {
+        d.depth_or_array_size = (d.depth_or_array_size >> first.min(15)).max(1);
+    }
     d.mip_levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX)) as u16;
     let mut out = [0u32; 14];
     // SAFETY: as above, into 56 bytes.
@@ -3022,11 +3070,12 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 /// resource description `desc` (words), made in the copy destination state.
 pub(crate) fn placed_host_texture(
     desc: &[u32; 14],
+    policy: crate::texheap::Policy,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, crate::texheap::Placement)> {
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    let (texture, _, placement) = host_texture(&d, COPY_DEST, std::ptr::null(), None, 0)?;
+    let (texture, _, placement) = host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, policy)?;
     Some((texture, placement?))
 }
 
@@ -3494,6 +3543,47 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 #[cfg(test)]
 mod texture_at_cache_tests {
     use super::*;
+
+    #[test]
+    fn mip_tail_shrinks_volume_depth_but_keeps_array_slices() {
+        const TEXTURE_2D: u32 = 3;
+        for (dimension, depths) in [(TEXTURE_3D, [8, 4, 2, 1, 1, 1]), (TEXTURE_2D, [8; 6])] {
+            let mut desc = [0; 14];
+            desc[0] = dimension;
+            desc[4] = 32;
+            desc[6] = 32;
+            desc[7] = 6 << 16 | 8;
+            for (first, depth) in depths.into_iter().enumerate() {
+                let tail = placed_desc_from(&desc, first as u32, 6);
+                assert_eq!([tail[4], tail[6], tail[7] & 0xffff], [32 >> first, 32 >> first, depth]);
+                assert_eq!(tail[7] >> 16, 6 - first as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn mip_layouts_follow_submission_order_and_never_merge_planes() {
+        let shape = [4, 2, 2];
+        let mut state = Layouts { all: 0, each: Vec::new() };
+        let a = [1, 3, 0, 2, 0, 2];
+        let b = [14, 0, 0, 0, 0, 0];
+        state.apply(shape, a, 3);
+        state.apply(shape, b, 8);
+        let mut expanded = [u32::MAX; 16];
+        let runs = state.ranges(shape);
+        assert_eq!(runs.len(), 10);
+        for (sub, layout) in runs {
+            assert_ne!(sub, crate::barriers::WHOLE);
+            assert_eq!((sub[3], sub[5]), (1, 1));
+            Layouts::spans(shape, sub, |span| expanded[span].fill(layout));
+        }
+        assert_eq!(expanded, [0,3,3,3, 0,3,3,3, 0,3,3,3, 0,3,8,3]);
+        state.apply(shape, a, 0);
+        assert_eq!(state.ranges(shape), [(crate::barriers::WHOLE, 0)]);
+        state.apply(shape, b, 8);
+        state.apply(shape, a, 3);
+        assert_eq!(state.each[14], 3);
+    }
 
     #[test]
     fn texture_at_cache_defaults_off_and_honors_enable_values() {

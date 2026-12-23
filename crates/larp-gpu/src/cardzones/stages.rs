@@ -4,7 +4,7 @@
 
 mod passes;
 
-use super::{AFTER_UPSCALER, OnList, START, frame_pacing::FramePacing};
+use super::{AFTER_UPSCALER, HostList, START, frame_pacing::FramePacing};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
@@ -13,6 +13,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) fn stage_times() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("LARP_GPU_STAGE_TIMES").is_ok_and(|v| v == "1"))
+}
+
+/// Collect the presentation intervals independently of command-list probes.
+/// The dedicated benchmark launcher still requests the full timings.
+pub(crate) fn report_frames() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        stage_times() || std::env::var("LARP_GPU_STAGE_TIMES").is_ok_and(|v| v == "pacing")
+    })
 }
 
 /// Enables render-pass detail alongside the stage summary.
@@ -94,13 +103,92 @@ static QUEUES: [Mutex<Queue>; 2] = [const {
     })
 }; 2];
 
-pub(super) fn landed(queue: usize, zones: &OnList) {
-    let mut m = zones.marks();
+// Preserve the title's numeric phase when passes::Breakdown would
+// attribute this interval to a title scope. Layer work, boundaries and
+// overflow markers take precedence over a surrounding title scope.
+fn span_phase(mark: &super::Mark) -> u64 {
+    match mark.name.as_str() {
+        START => 65_536,
+        AFTER_UPSCALER => 65_537,
+        name if name == fsr_name() => 65_538,
+        crate::dlssfg::CARD_INPUTS => 65_539,
+        super::PASS_OVERFLOW => 65_540,
+        "layer: ray-tracing structure builds" => 65_541,
+        name if name.starts_with("layer:") => 65_542,
+        _ => match mark.scope {
+            None => 65_543,
+            Some(scope) => scope.strip_prefix("phase ")
+                .and_then(|s| s.split(':').next()?.parse::<u16>().ok())
+                .map_or(65_544, u64::from),
+        },
+    }
+}
+
+// Input has already passed the length, monotonicity and ownership
+// checks. Only scan a second time if the whole list took at least 10 ms.
+fn long_spans(
+    marks: &[super::Mark],
+    ticks: &[u64],
+    list: u64,
+    hz: u64,
+    mut emit: impl FnMut([u64; 6]),
+) {
+    let threshold = hz.div_ceil(100);
+    if hz == 0 || ticks[ticks.len() - 1] - ticks[0] < threshold {
+        return;
+    }
+    for (i, mark) in marks.iter().enumerate() {
+        let (start, end) = (ticks[i], ticks[i + 1]);
+        if end - start >= threshold {
+            emit([list, i as u64, span_phase(mark), start, end, hz]);
+        }
+    }
+}
+
+#[test]
+fn long_spans_keep_exact_ticks_and_title_or_layer_identity() {
+    use super::{Mark, MarkName};
+    let mark = |scope, name| Mark { scope, name: MarkName::Text(std::borrow::Cow::Borrowed(name)) };
+    let marks = [
+        mark(None, START),
+        mark(Some("phase 14"), super::PHASE_WORK),
+        mark(Some(super::LIGHTING_PHASE), super::LIGHTING_OVERFLOW),
+        mark(Some("phase 14"), "layer: ray-tracing structure builds"),
+        mark(Some("phase 14"), super::PASS_OVERFLOW),
+    ];
+    let ticks = [1, 101, 202, 303, 504, 605];
+    let mut events = Vec::new();
+    long_spans(&marks, &ticks, 7, 10_001, |e| events.push(e));
+    assert_eq!(events, vec![
+        [7, 1, 14, 101, 202, 10_001],
+        [7, 2, 1, 202, 303, 10_001],
+        [7, 3, 65_541, 303, 504, 10_001],
+        [7, 4, 65_540, 504, 605, 10_001],
+    ]);
+    long_spans(&marks, &ticks, 7, 0, |_| panic!("missing frequency"));
+    long_spans(&marks, &ticks, 7, 100_000, |_| panic!("short list"));
+    long_spans(&marks[..1], &ticks[..2], 7, 10_000, |e| events.push(e));
+    assert_eq!(events.last(), Some(&[7, 0, 65_536, 1, 101, 10_000]));
+    assert_eq!(span_phase(&mark(Some("phase 65536"), super::PHASE_WORK)), 65_544);
+}
+
+pub(super) fn landed(queue: usize, list: &HostList, number: u64) {
+    let mut m = list.zones.marks();
+    // A replay can overwrite this list's readback. The submitter marks
+    // ownership under this lock for all timed lists during capture.
+    if !m.probes.valid(number, queue) {
+        crate::incident::emit("probe_replay", number, queue as u8, [list.id(), 0, 0, 0, 0, 0]);
+        QUEUES[queue].lock().unwrap_or_else(|e| e.into_inner()).repeated_lists += 1;
+        return;
+    }
     let mut totals = QUEUES[queue].lock().unwrap_or_else(|e| e.into_inner());
     if m.truncated
         || m.marks.first().is_none_or(|first| first.name.as_str() != START)
         || m.closed != m.marks.len() + 1
     {
+        if m.probes.used != 0 {
+            crate::incident::emit("probe_missing", number, queue as u8, [list.id(), 0, m.probes.used.into(), 0, 0, 0]);
+        }
         totals.missing_lists += 1;
         return;
     }
@@ -124,6 +212,7 @@ pub(super) fn landed(queue: usize, zones: &OnList) {
     }
     totals.measured_lists += 1;
     totals.merged_lighting += m.merged_lighting;
+    let detail = pass_times();
     for (i, mark) in m.marks.iter().enumerate() {
         let duration = ticks[i + 1] - ticks[i];
         let name = mark.name.as_str();
@@ -140,13 +229,26 @@ pub(super) fn landed(queue: usize, zones: &OnList) {
             }
         } else {
             totals.render.add(duration);
-            if pass_times() {
+            if detail {
                 totals
                     .passes
                     .get_or_insert_with(passes::Breakdown::configured)
                     .record(mark, duration);
             }
         }
+    }
+    drop(totals);
+    // Keep the list lock through attribution, including on lists with
+    // no command probes. Never assign a submission to an untracked list.
+    if m.probes.owns(number, queue) && crate::incident::enabled()
+        && let Some(hz) = crate::host::host_if_initialized().and_then(|h| h.stage_clock_hz(queue))
+    {
+        long_spans(&m.marks, ticks, list.id(), hz, |data| {
+            crate::incident::emit("gpu_span", number, queue as u8, data);
+        });
+    }
+    if m.probes.used != 0 {
+        m.probes.landed(list.id(), number, queue, stamps, (stamp.1, stamp.2));
     }
     m.stage_landed = Some(stamp);
 }
@@ -166,12 +268,16 @@ pub(crate) fn xess_present_sample(ms: f64) {
 const QUEUE_LIMIT: usize = 4;
 const INTERVAL_LIMIT: usize = 8_000;
 
-struct Window {
-    number: u64,
-    frames: u64,
+struct Timings {
     queues: [Queue; 2],
     xess: (f64, u64),
     host: crate::host::waits::Snapshot,
+}
+
+struct Window {
+    number: u64,
+    frames: u64,
+    timings: Option<Timings>,
     intervals: Vec<u32>,
     intervals_lost: bool,
     queue_full: u64,
@@ -196,7 +302,7 @@ struct Reporter {
 static REPORTER: OnceLock<Mutex<Option<Reporter>>> = OnceLock::new();
 
 pub fn start_gpu_reports() {
-    if !stage_times() {
+    if !report_frames() {
         return;
     }
     REPORTER.get_or_init(|| Mutex::new(start_reporter()));
@@ -313,9 +419,14 @@ pub(super) fn report(frames: u64, intervals: Vec<u32>) {
         reporter.queue_full += 1;
         return;
     }
-    let Some((queues, xess)) = take_counters() else {
-        reporter.counters_busy += 1;
-        return;
+    let timings = if stage_times() {
+        let Some((queues, xess)) = take_counters() else {
+            reporter.counters_busy += 1;
+            return;
+        };
+        Some(Timings { queues, xess, host: crate::host::waits::take() })
+    } else {
+        None
     };
 
     let captured_unix_us = SystemTime::now()
@@ -324,9 +435,7 @@ pub(super) fn report(frames: u64, intervals: Vec<u32>) {
     let window = Window {
         number: reporter.number,
         frames: std::mem::take(&mut reporter.frames),
-        queues,
-        xess,
-        host: crate::host::waits::take(),
+        timings,
         intervals: std::mem::take(&mut reporter.intervals),
         intervals_lost: std::mem::take(&mut reporter.intervals_lost),
         queue_full: std::mem::take(&mut reporter.queue_full),
@@ -356,9 +465,7 @@ fn write_reports(receive: Receiver<Window>, pending: &AtomicUsize) {
         let Window {
             number: window,
             frames,
-            queues,
-            xess: (sum, samples),
-            host,
+            timings,
             intervals,
             intervals_lost,
             queue_full,
@@ -373,6 +480,18 @@ fn write_reports(receive: Receiver<Window>, pending: &AtomicUsize) {
             snapshot_us, queued_us = began.duration_since(captured_at).as_micros() as u64,
             queue_full, counters_busy, intervals_lost, "GPU report window"
         );
+        if let Some(timings) = timings {
+            timings.report(window, frames);
+        }
+        pacing.report(window, captured_unix_us, &intervals, intervals_lost);
+        tracing::info!(window, worker_us = began.elapsed().as_micros() as u64, "GPU report completed");
+        pending.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl Timings {
+    fn report(self, window: u64, frames: u64) {
+        let Self { queues, xess: (sum, samples), host } = self;
         for (queue, totals) in queues.into_iter().enumerate() {
             let hz = crate::host::host_if_initialized().and_then(|host| host.stage_clock_hz(queue));
             let queue_name = ["graphics", "compute"][queue];
@@ -400,8 +519,5 @@ fn write_reports(receive: Receiver<Window>, pending: &AtomicUsize) {
         };
         tracing::info!(xess_present_queue_ms = %mean, confirmed_2x_samples = samples, window, "GPU stage timings");
         host.report(window, frames);
-        pacing.report(window, captured_unix_us, &intervals, intervals_lost);
-        tracing::info!(window, worker_us = began.elapsed().as_micros() as u64, "GPU report completed");
-        pending.fetch_sub(1, Ordering::Release);
     }
 }

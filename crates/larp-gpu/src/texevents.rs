@@ -106,12 +106,13 @@ const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
 const BOUND: u64 = 256 << 20;
-/// Upload memory is cut from buffers of this size; a request over
+/// Maximum upload arena size. A request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
-const ARENA: u64 = 32 << 20;
+const ARENA: u64 = crate::heaps::UPLOAD_ARENA;
 const OWN_UPLOAD: u64 = 8 << 20;
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
+const _: () = assert!(OWN_UPLOAD.next_multiple_of(PLACEMENT) <= crate::heaps::MIN_UPLOAD_ARENA);
 /// The host's shader-read state for textures.
 const SHADER_READ: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
@@ -438,6 +439,12 @@ pub(crate) struct Hosted {
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
     ready: AtomicBool,
+    /// Placement or a source needed to populate this mip chain failed.
+    /// This is independent of the transition back to the resting state.
+    incomplete: AtomicBool,
+    /// Telemetry only. A storage worker already deferred this exact mip
+    /// texture when a cold demand lookup began.
+    deferred: AtomicBool,
     /// The submission whose lists its first drain's copy went ahead of (0:
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
@@ -492,6 +499,122 @@ static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
+// The process has one immutable host device (host::HOST). Only cache the
+// size estimate for speculative placement on node 0, not a placement,
+// reservation or a failure. The allocator still queries its actual layout.
+type SizeEntry = std::cell::Cell<Option<(D3D12_RESOURCE_DESC, u64)>>;
+thread_local! {
+    static MIP_SIZES: [SizeEntry; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
+}
+
+fn mip_size(desc: D3D12_RESOURCE_DESC, query: impl FnOnce() -> u64) -> (u64, bool) {
+    MIP_SIZES.with(|sizes| {
+        let key = desc.Width.max(1).ilog2() ^ desc.Height.max(1).ilog2().rotate_left(1) ^ desc.Format.0 as u32;
+        let slot = &sizes[key as usize % sizes.len()];
+        if let Some((saved, bytes)) = slot.get() && saved == desc {
+            return (bytes, true);
+        }
+        let bytes = query();
+        if !matches!(bytes, 0 | u64::MAX) {
+            slot.set(Some((desc, bytes)));
+        }
+        (bytes, false)
+    })
+}
+
+// Allocation-info calls, hits, paused before query, demand creations by
+// drain and slot, wall time of their slow first requests (overlap possible).
+static MIP_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static MIP_DEMAND: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+// Eligible, admitted, made, bytes, missed, elapsed ns of admitted probes.
+static MIP_HOLES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+// Pairs of count and elapsed ns. Keep sub-ms creations, which can add
+// up to tens of ms in one drain. A losing lookup never counts as a make.
+fn note_mip_demand(counts: &[AtomicU64; 6], creator: bool, deferred: bool, ns: u64) {
+    let i = match (creator, deferred) {
+        (true, true) => 0,
+        (true, false) => 2,
+        (false, _) => 4,
+    };
+    counts[i].fetch_add(1, Relaxed);
+    counts[i + 1].fetch_add(ns, Relaxed);
+}
+
+#[test]
+fn cold_mip_requests_distinguish_deferred_creators_from_racing_readers() {
+    let counts = [const { AtomicU64::new(0) }; 6];
+    note_mip_demand(&counts, true, true, 44);
+    note_mip_demand(&counts, true, true, 102);
+    note_mip_demand(&counts, true, false, 72);
+    note_mip_demand(&counts, false, true, 500);
+    note_mip_demand(&counts, false, false, 600);
+    assert_eq!(counts.map(AtomicU64::into_inner), [2, 146, 1, 72, 2, 1100]);
+}
+
+pub(crate) fn sample_mips() {
+    let mut holes = MIP_HOLES.each_ref().map(|n| n.swap(0, Relaxed));
+    if holes != [0; 6] {
+        holes[5] /= 1_000;
+        crate::incident::emit("mip_holes", 0, 255, holes);
+    }
+    let counts = MIP_COUNTS.each_ref().map(|n| n.swap(0, Relaxed));
+    if counts != [0; 6] {
+        crate::incident::emit("mip_sizing", 0, 255, counts);
+    }
+    let mut demand = MIP_DEMAND.each_ref().map(|n| n.swap(0, Relaxed));
+    if demand != [0; 6] {
+        for ns in demand.iter_mut().skip(1).step_by(2) {
+            *ns /= 1_000;
+        }
+        crate::incident::emit("mip_demand", 0, 255, demand);
+    }
+}
+
+#[test]
+fn mip_size_requires_exact_description_and_retries_invalid_results() {
+    let d = D3D12_RESOURCE_DESC { Width: 256, Height: 128, ..Default::default() };
+    let other = D3D12_RESOURCE_DESC { Alignment: 65536, ..d };
+    MIP_SIZES.with(|s| s.iter().for_each(|entry| entry.set(None)));
+    assert_eq!(mip_size(d, || 0), (0, false));
+    assert_eq!(mip_size(d, || u64::MAX), (u64::MAX, false));
+    assert_eq!(mip_size(d, || 4096), (4096, false));
+    assert_eq!(mip_size(d, || panic!("duplicate probe")), (4096, true));
+    assert_eq!(mip_size(other, || 65536), (65536, false));
+    assert_eq!(mip_size(d, || 4096), (4096, false));
+    MIP_SIZES.with(|s| s.iter().for_each(|entry| entry.set(None)));
+}
+
+#[test]
+#[ignore = "requires a fresh native Radeon process"]
+fn radeon_mip_size_queries_match_the_driver() {
+    use std::hint::black_box;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let host = crate::host::host().unwrap();
+    assert!(host.is_amd() && !crate::host::on_wine());
+    let shapes = [128, 256, 512, 1024].map(|n| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: n, Height: 128, DepthOrArraySize: 1,
+        MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    });
+    // SAFETY: single-node D3D12 query for a valid texture description.
+    let ask = |d| unsafe { host.device.GetResourceAllocationInfo(0, &[d]).SizeInBytes };
+    let bytes = shapes.map(ask);
+    assert!(bytes.iter().all(|&b| !matches!(b, 0 | u64::MAX)));
+    for cached in [false, true] {
+        let mut calls = 0;
+        let t = std::time::Instant::now();
+        for i in 0..32768 {
+            let d = black_box(shapes[i % 4]);
+            let mut query = || { calls += 1; ask(d) };
+            let size = if cached { mip_size(d, query).0 } else { query() };
+            assert_eq!(size, bytes[i % 4]);
+        }
+        eprintln!("mip_size cached={cached} queries={calls} elapsed_us={}", t.elapsed().as_micros());
+        assert_eq!(calls, if cached { 4 } else { 32768 });
+    }
+}
+
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
 pub(crate) enum Maker {
@@ -502,6 +625,30 @@ pub(crate) enum Maker {
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
+}
+
+// Skip obvious misses before touching the small pool. The device's
+// allocation info in the shim is the authority on 4 KiB alignment.
+fn small_mip_candidate(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Width <= 128 && d.Height <= 128 && d.DepthOrArraySize == 1
+        && d.SampleDesc.Count == 1 && d.Alignment == 0
+        && !d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        && !d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+}
+
+#[test]
+fn small_mip_holes_skip_incompatible_descriptions() {
+    let d = crate::resource::placed_host_desc(&[3, 0, 0, 0, 32, 0, 64, 0x10001, 28, 1, 0, 0, 0, 0]).unwrap();
+    assert!(small_mip_candidate(&d));
+    for other in [
+        D3D12_RESOURCE_DESC { Width: 129, ..d },
+        D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..d },
+        D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..d },
+        D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..d },
+    ] {
+        assert!(!small_mip_candidate(&other));
+    }
 }
 
 // The same device already answered GetResourceAllocationInfo for the
@@ -600,6 +747,8 @@ impl Hosted {
             made: OnceCell::new(),
             kind,
             ready: AtomicBool::new(false),
+            incomplete: AtomicBool::new(false),
+            deferred: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
@@ -667,21 +816,70 @@ impl Hosted {
     /// A placement alone never marks the texture ready or changes copy order.
     pub(crate) fn precreate(&self) {
         use crate::host::transfers::Precreation;
+        use crate::texheap::Policy;
         if self.made.get().is_some() {
             return;
         }
         let start = crate::cardzones::stage_times().then(std::time::Instant::now);
-        // A demand placement may exceed the target if no free block fits.
-        // Leave that decision to the consumer when memory is tight.
-        let outcome = if crate::cardmem::may_grow(crate::texheap::BLOCK) {
-            match self.request(Maker::Thread, true) {
+        // Hold one claim until placement has returned, including when a
+        // competing drain wins. A large texture can need its own heap.
+        let mut reuse = None;
+        let claim = crate::host::host_if_initialized().and_then(|host| {
+            if crate::cardmem::mip_paused() {
+                if crate::incident::enabled() {
+                    MIP_COUNTS[2].fetch_add(1, Relaxed);
+                }
+                if !crate::incident::baseline_023() && small_mip_candidate(&self.desc) {
+                    if crate::incident::enabled() {
+                        MIP_HOLES[0].fetch_add(1, Relaxed);
+                    }
+                    reuse = crate::cardmem::try_small_mip();
+                }
+                return None;
+            }
+            // SAFETY: the live device and the host description from make().
+            let query = || unsafe { host.device.GetResourceAllocationInfo(0, &[self.desc]).SizeInBytes };
+            let (bytes, hit) = if crate::incident::reference() { (query(), false) } else { mip_size(self.desc, query) };
+            if crate::incident::enabled() {
+                MIP_COUNTS[usize::from(hit)].fetch_add(1, Relaxed);
+            }
+            crate::cardmem::reserve_mip(bytes)
+        });
+        let outcome = if let Some(_claim) = claim {
+            match self.request(Maker::Thread, true, Policy::Normal) {
                 (_, false) => Precreation::Raced,
                 (Some(_), true) => Precreation::Made,
                 (None, true) => Precreation::Failed,
             }
+        } else if let Some(ticket) = reuse {
+            let result = self.request(Maker::Thread, true, Policy::ReuseSmall);
+            let bytes = match result {
+                (Some(_), true) => self.bytes(),
+                _ => None,
+            };
+            if let Some(size) = bytes {
+                ticket.placed(size);
+            }
+            if crate::incident::enabled() {
+                MIP_HOLES[1].fetch_add(1, Relaxed);
+                MIP_HOLES[2].fetch_add(u64::from(bytes.is_some()), Relaxed);
+                MIP_HOLES[3].fetch_add(bytes.unwrap_or(0), Relaxed);
+                MIP_HOLES[4].fetch_add(u64::from(result.1 && result.0.is_none()), Relaxed);
+                if let Some(start) = start {
+                    MIP_HOLES[5].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+                }
+            }
+            match result {
+                (_, false) => Precreation::Raced,
+                (Some(_), true) => Precreation::Made,
+                (None, true) => Precreation::Deferred,
+            }
         } else {
             Precreation::Deferred
         };
+        if crate::incident::enabled() && matches!(outcome, Precreation::Deferred) {
+            self.deferred.store(true, Relaxed);
+        }
         if let Some(start) = start {
             crate::host::transfers::mip_precreate(start.elapsed(), outcome);
         }
@@ -689,17 +887,37 @@ impl Hosted {
 
     /// The flag tells the caller whether it attempted a demand allocation.
     pub(crate) fn texture_request(&self, by: Maker) -> (Option<&ID3D12Resource>, bool) {
-        self.request(by, false)
+        let observe = self.kind == MIP_HANDLE && !matches!(by, Maker::Thread)
+            && crate::incident::enabled() && self.made.get().is_none();
+        let start = observe.then(|| (self.deferred.load(Relaxed), std::time::Instant::now()));
+        let result = self.request(by, false, crate::texheap::Policy::Normal);
+        if let Some((deferred, start)) = start {
+            let ns = start.elapsed().as_nanos() as u64;
+            if result.0.is_some() {
+                note_mip_demand(&MIP_DEMAND, result.1, deferred, ns);
+                if result.1 {
+                    MIP_COUNTS[2 + by as usize].fetch_add(1, Relaxed);
+                }
+            }
+            let us = ns / 1_000;
+            if us >= 1000 {
+                MIP_COUNTS[5].fetch_add(us, Relaxed);
+                crate::incident::emit("mip_request", self.sent.load(Relaxed), 255, [
+                    us, by as u64, u64::from(result.1), u64::from(result.0.is_some()), self.desc.Width, u64::from(self.desc.Height),
+                ]);
+            }
+        }
+        result
     }
 
-    fn request(&self, by: Maker, speculative: bool) -> (Option<&ID3D12Resource>, bool) {
+    fn request(&self, by: Maker, speculative: bool, policy: crate::texheap::Policy) -> (Option<&ID3D12Resource>, bool) {
         let (result, creator) = resolve_texture(
             &self.made,
             speculative,
             || {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
-                let Some((texture, placement)) = crate::resource::placed_host_texture(&self.title) else {
+                let Some((texture, placement)) = crate::resource::placed_host_texture(&self.title, policy) else {
                     if !speculative {
                         NOT_MADE.fetch_add(1, Relaxed);
                     }
@@ -753,9 +971,13 @@ impl Hosted {
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
     }
 
-    /// The host had no memory for it (it never will).
+    /// Never re-use a partial chain as the source of a later promotion.
     pub(crate) fn unmade(&self) -> bool {
-        matches!(self.made.get(), Some(None))
+        self.incomplete.load(Relaxed) || matches!(self.made.get(), Some(None))
+    }
+
+    pub(crate) fn reject_chain(&self) {
+        self.incomplete.store(true, Relaxed);
     }
 
     /// An entry of the registry holds it from now on.
@@ -1116,6 +1338,7 @@ fn send_late(late: &Arc<Late>) {
 struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
+    capacity: u64,
     used: u64,
 }
 
@@ -1165,9 +1388,9 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+            let (buffer, data, capacity) = host.upload_arena()?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            Made::Arena(Arena { buffer, data, capacity, used: 0 })
         }
     })
 }
@@ -1187,9 +1410,9 @@ impl Queue {
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > a.capacity) {
             match made {
-                Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
+                Some(Made::Arena(a)) if len <= a.capacity => self.arena.replace(a).map(Made::Arena),
                 _ => return Err(Want::Arena),
             }
         } else {
@@ -1198,7 +1421,7 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        // SAFETY: the aligned cut fits the actual width of the mapped resource.
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
@@ -1326,11 +1549,23 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         UploadClaim::Ready((mut g, cut)) => return Some(then(g.as_mut().unwrap(), cut)),
         UploadClaim::Make(want, guard) => (want, guard),
     };
-    let bytes = match want { Want::Arena => ARENA, Want::Own(size) => size };
+    let requested = match want { Want::Arena => ARENA, Want::Own(size) => size };
     let start = crate::cardzones::stage_times().then(std::time::Instant::now);
     let made = make_upload(want);
     if let Some(start) = start {
+        let bytes = match &made {
+            Some(Made::Arena(a)) => a.capacity,
+            _ => requested,
+        };
         crate::host::transfers::texture_allocation(start, bytes, made.is_none());
+        if crate::incident::enabled() {
+            let us = start.elapsed().as_micros() as u64;
+            if us >= 1000 || bytes < requested || crate::incident::deep() {
+                crate::incident::emit("upload_create", 0, 255, [
+                    us, len, bytes, u64::from(creator.is_some()), u64::from(made.is_some()), requested,
+                ]);
+            }
+        }
     }
     let made = made?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1845,7 +2080,7 @@ fn find(r: &Registry, view: &View) -> Found {
     }
     let key = crate::resource::placed_desc_key(resource);
     let e = match r.entries.get(&address) {
-        Some(e) if e.key == key => e,
+        Some(e) if e.key == key && !e.hosted.incomplete.load(Relaxed) => e,
         Some(_) => return Found::none(Miss::Other, Some(NO_TEXTURE_OTHER)),
         None if crate::mips::is_handle(address) => return Found::none(Miss::Creation, Some(CREATION_NULL)),
         None => return Found::none(Miss::NoEntry, Some(NO_TEXTURE_NONE)),
@@ -2219,7 +2454,9 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let Some(new) = r.entries.get(&address)
+            .filter(|e| e.key == new_key && !e.hosted.incomplete.load(Relaxed))
+            .map(|e| e.hosted.clone()) else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
@@ -2417,7 +2654,9 @@ pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
         let mut held = held();
-        due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
+        due.extend(held.iter_mut().filter(|(_, h)| {
+            h.hosted.left.load(Relaxed) || h.hosted.incomplete.load(Relaxed) || h.hosted.copied_before_any_reader()
+        }).map(
             |(&handle, h)| {
                 h.due = true;
                 handle
@@ -2793,6 +3032,82 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     if replaced {
         told(handle);
     }
+}
+
+/// Remove only failed exchanges. The last working entry and any newer
+/// pending changes survive. An invalid first entry remains a null view
+/// until it is replaced or released, so later exchanges still have a key.
+pub(crate) fn handle_failed(handle: u64, hosted: &Arc<Hosted>) {
+    hosted.reject_chain();
+    with_registry(|r| {
+        if let Some(waiting) = r.waiting.get_mut(&handle) {
+            waiting.retain(|entry| {
+                if Arc::ptr_eq(&entry.hosted, hosted) {
+                    entry.hosted.leave();
+                    false
+                } else {
+                    true
+                }
+            });
+            if waiting.is_empty() {
+                r.waiting.remove(&handle);
+            }
+        }
+    });
+    told(handle);
+    tracing::error!(handle, "mips: incomplete texture exchange rejected, keeping previous view if available");
+}
+
+#[test]
+#[ignore = "isolated D3D12 device and mip registry"]
+fn mip_failed_dependency_keeps_the_old_view_across_drains() {
+    use crate::mips::Op;
+    let host = crate::host::host().unwrap();
+    let list = host.new_list().unwrap();
+    list.close();
+    let key = [3, 0, 0, 0, 128, 0, 128, 0x30001, 28, 1, 0, 0, 0, 0];
+    let shape = handle_shape(&key, 0).unwrap();
+    let make = || Hosted::for_handle(&shape).unwrap();
+    let handle = 123;
+    let old = make();
+    handle_shows(handle, key, 0, shape.clone(), old.clone());
+    crate::mips::queue([Op::Shows { handle, hosted: old.clone() }]);
+    host.execute(&[&list]);
+    assert!(old.ready());
+    let failed = make();
+    // Inject the same permanent failure as a refused demand allocation,
+    // without exhausting the system or simulating a device removal.
+    assert!(failed.made.set(None).is_ok());
+    let mut source = failed;
+    for _ in 0..2 {
+        let next = make();
+        handle_shows(handle, key, 0, shape.clone(), next.clone());
+        crate::mips::queue([
+            Op::Copy { from: source, into: next.clone(), subresources: vec![(1, 1)] },
+            Op::Shows { handle, hosted: next.clone() },
+        ]);
+        let list = host.new_list().unwrap();
+        list.close();
+        host.execute(&[&list]);
+        assert!(next.unmade());
+        assert_eq!(next.sent.load(Relaxed), 0);
+        assert_eq!(next.entries.load(Relaxed), 0);
+        with_registry(|r| {
+            assert!(Arc::ptr_eq(&r.entries[&handle].hosted, &old));
+            assert!(!r.waiting.contains_key(&handle));
+        });
+        source = next;
+    }
+    // A later independent chain can still replace the previous view.
+    let replacement = make();
+    handle_shows(handle, key, 0, shape, replacement.clone());
+    crate::mips::queue([Op::Shows { handle, hosted: replacement.clone() }]);
+    let list = host.new_list().unwrap();
+    list.close();
+    host.execute(&[&list]);
+    with_registry(|r| assert!(Arc::ptr_eq(&r.entries[&handle].hosted, &replacement)));
+    assert_eq!(old.entries.load(Relaxed), 0);
+    handle_released(handle);
 }
 
 /// A drain sent `hosted`'s copies ahead of its submission's lists

@@ -150,12 +150,33 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
     }
 }
 
-fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
+pub(crate) enum ProbeOwner<'a> {
+    Heap(&'a ID3D12Heap),
+    Committed(&'a ID3D12Resource),
+}
+
+/// Set HIGH once for an allocation whose ownership was established at creation.
+/// The caller supplies the owning heap, or a known committed title buffer.
+pub(crate) fn promote_probe(
+    device: &ID3D12Device,
+    owner: ProbeOwner<'_>,
+) -> bool {
+    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let object = match owner {
+        ProbeOwner::Heap(heap) => heap.cast::<ID3D12Pageable>(),
+        ProbeOwner::Committed(resource) => resource.cast::<ID3D12Pageable>(),
+    };
+    object.is_ok_and(|object| set_pageable(device, &object, Priority::Critical))
+}
+
+fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) -> bool {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
         }
-        return;
+        return false;
     };
     let objects = [Some(pageable.clone())];
     let priorities = [priority.raw()];
@@ -164,6 +185,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
     match result {
         Ok(()) => {
             COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
+            return true;
         }
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
             if SUPPORTED.swap(false, Ordering::Relaxed) {
@@ -178,9 +200,9 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
             }
         }
     }
+    false
 }
 
-#[cfg(test)]
 pub(crate) fn counts() -> [u64; 4] {
     [
         COUNTS[0].load(Ordering::Relaxed),
